@@ -18,7 +18,7 @@ def get_gallery_db_path() -> str:
     # Check default paths based on OS
     if os.name == "nt":
         candidates = [
-            r"F:\amd\gallery\gallery.db",
+            r"G:\Galleries\People\gallery.db",
             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "gallery.db"),
             os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "ColONEL-KFC", "gallery.db"),
         ]
