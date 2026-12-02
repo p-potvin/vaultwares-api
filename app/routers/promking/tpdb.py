@@ -44,11 +44,12 @@ def _gender(value: str | None) -> str:
 
 
 def _as_scene(item: dict) -> dict:
-    """A catalog scene in the shape the matching code reads (TPDB's: site, performers, tags as dicts)."""
+    """A catalog scene in the shape the matching code reads (site, performers, tags, details)."""
     return {
         "id": f"{item.get('source')}:{item.get('id')}",
         "title": item.get("title"),
         "date": item.get("date"),
+        "details": item.get("details") or item.get("description"),
         "url": item.get("url"),
         "image": item.get("image"),
         "site": {"name": item.get("studio_name")} if item.get("studio_name") else None,
@@ -57,6 +58,32 @@ def _as_scene(item: dict) -> dict:
         "tags": [{"name": t if isinstance(t, str) else (t or {}).get("name")} for t in item.get("tags") or []],
         "source": item.get("source"),
     }
+
+
+async def _enrich_scene_details(client: httpx.AsyncClient, scene: dict) -> dict:
+    """Fetch full scene record from local catalog when list result omits `details`."""
+    if scene.get("details"):
+        return scene
+    scene_id = str(scene.get("id") or "")
+    if ":" not in scene_id:
+        return scene
+    source, raw_id = scene_id.split(":", 1)
+    if not source or not raw_id:
+        return scene
+    try:
+        resp = await client.get(
+            f"{CATALOG_BASE}/v1/scenes/{source}/{raw_id}",
+            headers={"X-VW-Project": CATALOG_PROJECT},
+            timeout=10.0,
+        )
+        if resp.status_code == 200:
+            full = resp.json()
+            details = full.get("details") or full.get("description")
+            if details:
+                scene["details"] = details
+    except Exception:
+        pass
+    return scene
 
 
 def _as_person(item: dict, kind: str) -> dict:
@@ -433,6 +460,11 @@ async def fetch_tpdb_tags(title: str, performer_hints: list[str] | None = None) 
         return None
 
     scene = data["data"][0]
+    try:
+        async with httpx.AsyncClient() as client:
+            scene = await _enrich_scene_details(client, scene)
+    except Exception:
+        pass
 
     categories = [tag["name"] for tag in scene.get("tags", [])]
     performers = [perf["name"] for perf in scene.get("performers", [])]

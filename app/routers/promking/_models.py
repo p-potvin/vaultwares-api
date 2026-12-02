@@ -17,6 +17,7 @@ class TermRef(BaseModel):
     id: int
     name: str
     slug: str
+    description: Optional[str] = None
     image_url: Optional[str] = None
     gender: Optional[str] = None
     disabled: bool = False
@@ -514,5 +515,34 @@ class BatchTaxonomyReplaceResponse(BaseModel):
     video_recount: int
     errors: list[TaxonomyConflict] = Field(default_factory=list)
 
+
+class SitemapVideoItem(BaseModel):
+    id: int
+    slug: str
+    title: str
+    description: Optional[str] = None
+    duration_seconds: Optional[int] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+    uploaded_at: Optional[datetime] = None
+    views: int = 0
+    has_thumbnail: bool = True
+
+
+class SitemapSummaryResponse(BaseModel):
+    site: Site
+    total: int
+    pages: int
+    limit: int
+    lastmod: Optional[datetime] = None
+
+
+class SitemapVideosPageResponse(BaseModel):
+    site: Site
+    page: int
+    limit: int
+    total: int
+    pages: int
+    items: list[SitemapVideoItem]
 
 

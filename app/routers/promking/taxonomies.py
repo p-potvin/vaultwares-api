@@ -3,16 +3,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import asyncio
+import os
+from pathlib import Path as FsPath
 import re
 import time
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from fastapi.responses import Response
 from fastapi.concurrency import run_in_threadpool
+import httpx
 import urllib.request
 import urllib.parse
 import io
-from PIL import Image
+from PIL import Image, ImageOps
 
 import asyncpg
 from .db import get_pool
@@ -62,18 +65,7 @@ _hot_terms_refreshing: set[str] = set()
 
 
 def _format_term_refs(items: list[dict], request: Request) -> list[TermRef]:
-    user_agent = request.headers.get("user-agent", "").lower()
-    is_mobile = "mobile" in user_agent or "android" in user_agent or "iphone" in user_agent
-    resize_param = request.query_params.get("resize") == "true" or request.headers.get("x-resize-mobile") == "true"
-    results = []
-    for item in items:
-        it = dict(item)
-        if it.get("image_url") and (is_mobile or resize_param):
-            original_url = it["image_url"]
-            escaped_url = urllib.parse.quote_plus(original_url)
-            it["image_url"] = f"/api/promking/taxonomies/image/resize?url={escaped_url}&w=150&h=150"
-        results.append(TermRef(**it))
-    return results
+    return [TermRef(**dict(item)) for item in items]
 
 
 @dataclass(frozen=True)
@@ -102,6 +94,155 @@ def get_table_config(kind: TaxonomyKind | WriteTaxonomyKind) -> TaxonomyTableCon
 def slugify(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
     return slug or "term"
+
+
+_AVATAR_HIT_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
+_AVATAR_MISS_TTL_SECONDS = 60 * 60 * 6       # 6 hours
+_CATALOG_BASE = os.environ.get("PROMKING_CATALOG_URL", "http://100.71.101.21:8750").rstrip("/")
+_CATALOG_PROJECT = "vaultwares-api"
+
+
+def _avatar_cache_dir() -> FsPath:
+    env_dir = (os.environ.get("PROMKING_AVATAR_CACHE_DIR") or "").strip()
+    if env_dir:
+        return FsPath(env_dir)
+    return FsPath.home() / ".cache" / "promking-avatars"
+
+
+def _to_webp_avatar(raw_bytes: bytes, size: int = 240) -> bytes:
+    img = Image.open(io.BytesIO(raw_bytes))
+    img = ImageOps.exif_transpose(img)
+    img.thumbnail((size, size), Image.Resampling.LANCZOS)
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+    out = io.BytesIO()
+    img.save(out, format="WEBP", quality=85, method=4)
+    return out.getvalue()
+
+
+@router.get("/avatar/pornstar/{slug}")
+async def get_pornstar_avatar(slug: str = Path(...)):
+    """Serve a locally cached 240px WebP avatar for a pornstar without exposing external URLs."""
+    if not re.match(r"^[a-z0-9-]{1,120}$", slug, re.I):
+        raise HTTPException(status_code=400, detail="Invalid slug")
+
+    cache_dir = _avatar_cache_dir()
+    hit_path = cache_dir / f"{slug}.webp"
+    miss_path = cache_dir / f"{slug}.miss"
+
+    now = time.time()
+    if miss_path.exists() and (now - miss_path.stat().st_mtime) < _AVATAR_MISS_TTL_SECONDS:
+        raise HTTPException(status_code=404, detail="Avatar not found")
+    if hit_path.exists() and (now - hit_path.stat().st_mtime) < _AVATAR_HIT_TTL_SECONDS:
+        data = await asyncio.to_thread(hit_path.read_bytes)
+        return Response(
+            content=data,
+            media_type="image/webp",
+            headers={"Cache-Control": "public, max-age=604800, immutable"},
+        )
+
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT name, image_url FROM pornstars WHERE slug = $1 AND deleted_at IS NULL",
+            slug,
+        )
+    if not row:
+        raise HTTPException(status_code=404, detail="Pornstar not found")
+
+    name = (row["name"] or "").strip()
+    db_image_url = (row["image_url"] or "").strip()
+    raw_bytes: bytes | None = None
+
+    def _norm(val: str | None) -> str:
+        return re.sub(r"[^a-z0-9]", "", (val or "").lower())
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        # 1. Prefer local catalog (vault-raggae) performer picture / permanent archive
+        catalog_image: str | None = None
+        local_picture: str | None = None
+        if name:
+            try:
+                r = await client.get(
+                    f"{_CATALOG_BASE}/v1/performers",
+                    params={"q": name, "limit": 10},
+                    headers={"X-VW-Project": _CATALOG_PROJECT},
+                    timeout=8.0,
+                )
+                if r.status_code == 200:
+                    items = r.json().get("items") or []
+                    want = _norm(name)
+                    exact = [i for i in items if _norm(i.get("name")) == want] or items
+                    exact.sort(key=lambda i: (not i.get("local_picture"), not i.get("image"), -(i.get("scenes") or 0)))
+                    if exact:
+                        local_picture = exact[0].get("local_picture")
+                        catalog_image = exact[0].get("image")
+            except Exception:
+                pass
+
+        if local_picture:
+            try:
+                r = await client.get(
+                    f"{_CATALOG_BASE}/v1/img",
+                    params={"path": local_picture, "w": 240},
+                    headers={"X-VW-Project": _CATALOG_PROJECT},
+                )
+                if r.status_code == 200 and r.content:
+                    raw_bytes = r.content
+            except Exception:
+                pass
+
+        remote_candidate = catalog_image or db_image_url
+        if raw_bytes is None and remote_candidate and remote_candidate.startswith(("http://", "https://")):
+            try:
+                r = await client.get(
+                    f"{_CATALOG_BASE}/v1/img",
+                    params={"u": remote_candidate, "w": 240},
+                    headers={"X-VW-Project": _CATALOG_PROJECT},
+                )
+                if r.status_code == 200 and r.content:
+                    raw_bytes = r.content
+            except Exception:
+                pass
+
+            if raw_bytes is None and db_image_url.startswith(("http://", "https://")):
+                try:
+                    r = await client.get(
+                        db_image_url,
+                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                    )
+                    if r.status_code == 200 and r.content:
+                        raw_bytes = r.content
+                except Exception:
+                    pass
+
+    try:
+        await asyncio.to_thread(cache_dir.mkdir, parents=True, exist_ok=True)
+    except Exception:
+        pass
+
+    if not raw_bytes:
+        try:
+            await asyncio.to_thread(miss_path.write_bytes, b"")
+        except Exception:
+            pass
+        raise HTTPException(status_code=404, detail="Avatar unavailable")
+
+    try:
+        webp_bytes = await run_in_threadpool(_to_webp_avatar, raw_bytes, 240)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to process avatar image")
+
+    try:
+        await asyncio.to_thread(hit_path.write_bytes, webp_bytes)
+    except Exception:
+        pass
+
+    return Response(
+        content=webp_bytes,
+        media_type="image/webp",
+        headers={"Cache-Control": "public, max-age=604800, immutable"},
+    )
 
 
 @router.get("/{kind}", response_model=list[TermRef])
@@ -134,8 +275,8 @@ async def list_terms(
     if effective_gender is None and table_config.has_gender:
         effective_gender = await resolve_pornstar_gender(site)
 
-    select_cols = f"{table}.id, {table}.name, {table}.slug, {table}.disabled, {table}.undesirable"
-    group_cols = f"{table}.id, {table}.name, {table}.slug, {table}.disabled, {table}.undesirable"
+    select_cols = f"{table}.id, {table}.name, {table}.slug, {table}.description, {table}.disabled, {table}.undesirable"
+    group_cols = f"{table}.id, {table}.name, {table}.slug, {table}.description, {table}.disabled, {table}.undesirable"
     if table_config.has_gender:
         select_cols += f", {table}.gender"
         group_cols += f", {table}.gender"
@@ -358,7 +499,7 @@ async def get_term_by_slug(
     pool = await get_pool()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            f"SELECT id, name, slug, disabled, undesirable"
+            f"SELECT id, name, slug, description, disabled, undesirable"
             f"{', gender' if config.has_gender else ''}"
             f"{', image_url' if config.has_image else ''} "
             f"FROM {config.table} WHERE slug = $1 AND deleted_at IS NULL{' AND disabled = false AND undesirable = false' if not include_disabled else ''}",
@@ -377,18 +518,12 @@ async def get_term_by_slug(
         raise HTTPException(status_code=404, detail=f"No {kind[:-1]} with slug '{slug}'")
 
     image_url = row["image_url"] if config.has_image else None
-    user_agent = request.headers.get("user-agent", "").lower()
-    is_mobile = "mobile" in user_agent or "android" in user_agent or "iphone" in user_agent
-    resize_param = request.query_params.get("resize") == "true" or request.headers.get("x-resize-mobile") == "true"
-    
-    if image_url and (is_mobile or resize_param):
-        escaped_url = urllib.parse.quote_plus(image_url)
-        image_url = f"/api/promking/taxonomies/image/resize?url={escaped_url}&w=150&h=150"
 
     return TermRef(
         id=row["id"],
         name=row["name"],
         slug=row["slug"],
+        description=row["description"],
         gender=row["gender"] if config.has_gender else None,
         image_url=image_url,
         disabled=bool(row["disabled"]),

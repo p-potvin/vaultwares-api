@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 import asyncio
 import json
+import math
 import re
 import secrets
 import time
@@ -73,6 +74,9 @@ from ._models import (
     MergeAllDuplicatesRequest,
     MergeAllDuplicatesResponse,
     Site,
+    SitemapSummaryResponse,
+    SitemapVideoItem,
+    SitemapVideosPageResponse,
     TermRef,
     VideoDetail,
     VideoListItem,
@@ -1707,6 +1711,140 @@ async def count_videos(
     async with pool.acquire() as conn:
         total = await conn.fetchval(sql, *params)
     return {"total": int(total or 0)}
+
+
+CANONICAL_SITES: tuple[Site, ...] = ("fxv", "oneporn", "sexyprn")
+SITEMAP_CACHE_TTL_SECONDS = 300.0
+_sitemap_summary_cache: dict[tuple[str, int], tuple[float, SitemapSummaryResponse]] = {}
+_sitemap_page_cache: dict[tuple[str, int, int], tuple[float, SitemapVideosPageResponse]] = {}
+
+_ACTIVE_SITEMAP_WHERE = """
+    videos.disabled_at IS NULL
+    AND videos.is_onlyfans = false
+    AND NOT EXISTS (
+        SELECT 1 FROM video_pornstars vp
+        JOIN pornstars p ON p.id = vp.pornstar_id
+        WHERE vp.video_id = videos.id AND (p.disabled = true OR p.undesirable = true)
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM video_studios vs
+        JOIN studios s ON s.id = vs.studio_id
+        WHERE vs.video_id = videos.id AND (s.disabled = true OR s.undesirable = true)
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM video_categories vc
+        JOIN categories c ON c.id = vc.category_id
+        WHERE vc.video_id = videos.id AND (c.disabled = true OR c.undesirable = true)
+    )
+"""
+
+
+def canonical_site_slot(site: Site) -> int | None:
+    if site in CANONICAL_SITES:
+        return CANONICAL_SITES.index(site)
+    return None
+
+
+def _sitemap_slot_clause(site: Site) -> str:
+    slot = canonical_site_slot(site)
+    if slot is None:
+        return ""
+    return f" AND (videos.id % {len(CANONICAL_SITES)}) = {slot}"
+
+
+@router.get("/sitemap/summary", response_model=SitemapSummaryResponse)
+async def get_sitemap_summary(
+    site: Site = Query(...),
+    limit: int = Query(5000, ge=100, le=10000),
+) -> SitemapSummaryResponse:
+    cache_key = (site, limit)
+    cached = _sitemap_summary_cache.get(cache_key)
+    if cached and (time.time() - cached[0]) < SITEMAP_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    slot_clause = _sitemap_slot_clause(site)
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"""
+            SELECT COUNT(*)::int AS total,
+                   MAX(COALESCE(videos.updated_at, videos.created_at)) AS lastmod
+            FROM videos
+            WHERE {_ACTIVE_SITEMAP_WHERE}
+            {slot_clause}
+            """
+        )
+    total = int(row["total"] or 0) if row else 0
+    pages = max(1, math.ceil(total / limit))
+    res = SitemapSummaryResponse(
+        site=site,
+        total=total,
+        pages=pages,
+        limit=limit,
+        lastmod=row["lastmod"] if row else None,
+    )
+    _sitemap_summary_cache[cache_key] = (time.time(), res)
+    return res
+
+
+@router.get("/sitemap", response_model=SitemapVideosPageResponse)
+async def get_sitemap_videos_page(
+    site: Site = Query(...),
+    page: int = Query(1, ge=1),
+    limit: int = Query(5000, ge=100, le=10000),
+) -> SitemapVideosPageResponse:
+    cache_key = (site, page, limit)
+    cached = _sitemap_page_cache.get(cache_key)
+    if cached and (time.time() - cached[0]) < SITEMAP_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    summary = await get_sitemap_summary(site=site, limit=limit)
+    if page > summary.pages:
+        return SitemapVideosPageResponse(
+            site=site,
+            page=page,
+            limit=limit,
+            total=summary.total,
+            pages=summary.pages,
+            items=[],
+        )
+
+    offset = (page - 1) * limit
+    slot_clause = _sitemap_slot_clause(site)
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT videos.id,
+                   videos.slug,
+                   videos.title,
+                   videos.description,
+                   videos.duration_seconds,
+                   videos.created_at,
+                   videos.updated_at,
+                   videos.uploaded_at,
+                   videos.views,
+                   (videos.thumbnail_url IS NOT NULL AND videos.thumbnail_url <> '') AS has_thumbnail
+            FROM videos
+            WHERE {_ACTIVE_SITEMAP_WHERE}
+            {slot_clause}
+            ORDER BY videos.created_at DESC, videos.id DESC
+            LIMIT $1 OFFSET $2
+            """,
+            limit,
+            offset,
+        )
+    items = [SitemapVideoItem(**dict(r)) for r in rows]
+    res = SitemapVideosPageResponse(
+        site=site,
+        page=page,
+        limit=limit,
+        total=summary.total,
+        pages=summary.pages,
+        items=items,
+    )
+    _sitemap_page_cache[cache_key] = (time.time(), res)
+    return res
 
 
 @router.get("/{slug}", response_model=VideoDetail | None)

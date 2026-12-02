@@ -554,7 +554,15 @@ async def _validate_video_terms(
 
     tpdb_data = await fetch_tpdb_tags(v.get("title"), performer_hints=classified_porn) if needs_tpdb else None
     if tpdb_data:
-        v["_scene"] = tpdb_data.get("_scene")
+        scene = tpdb_data.get("_scene")
+        v["_scene"] = scene
+        if isinstance(scene, dict):
+            if not v.get("description"):
+                scene_desc = (scene.get("details") or scene.get("description") or "").strip()
+                if scene_desc:
+                    v["description"] = scene_desc
+            if not v.get("uploaded_at") and isinstance(scene.get("date"), str) and len(scene["date"]) == 10:
+                v["uploaded_at"] = scene["date"]
         # Route TPDB terms through classifier
         tpdb_cats = tpdb_data.get("categories", [])
         tpdb_porn = tpdb_data.get("performers", [])
