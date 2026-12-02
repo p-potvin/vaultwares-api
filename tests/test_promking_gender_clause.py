@@ -80,3 +80,15 @@ def test_taxonomies_module_still_casts_gender_to_text():
         "taxonomies.py contains an unsafe `.gender = ANY(...)` comparison — "
         "Postgres can't match the gender enum against text[] without a cast."
     )
+
+
+def test_get_video_and_favourites_apply_default_pornstar_gender():
+    promking_dir = Path(__file__).resolve().parents[1] / "app" / "routers" / "promking"
+    videos_src = (promking_dir / "videos.py").read_text()
+    get_video_section = videos_src.split("async def get_video(", 1)[1]
+    assert "resolve_pornstar_gender(site)" in get_video_section
+    assert "build_gender_clause(\n            effective_pornstar_gender" in get_video_section
+
+    viewers_src = (promking_dir / "viewers.py").read_text()
+    assert "resolve_pornstar_gender(site)" in viewers_src
+    assert "build_gender_clause(" in viewers_src

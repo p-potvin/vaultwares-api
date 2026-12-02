@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from .auth import get_current_promking_user
 from .db import get_pool
+from .settings_routes import resolve_pornstar_gender
 from ._models import Site
 
 router = APIRouter(prefix="/viewers", tags=["promking:viewers"])
@@ -98,12 +99,20 @@ async def list_my_favourites(
     user: dict = Depends(get_current_promking_user),
 ) -> FavouriteListResponse:
     """Video favourites for the current viewer, newest-first."""
+    from .videos import build_gender_clause
+
+    effective_pornstar_gender = await resolve_pornstar_gender(site)
+    gender_fragment, gender_params = build_gender_clause(
+        effective_pornstar_gender, "a.gender", 5
+    )
+    pornstar_gender_clause = f" AND {gender_fragment}" if gender_fragment else ""
+
     pool = await get_pool()
     async with pool.acquire() as conn:
         # Post-migration schema (2026-07-04): videos.site was replaced with
         # a video_sites(video_id, site) join table.
         rows = await conn.fetch(
-            """
+            f"""
             SELECT v.id, vs.site::text AS site, v.slug, v.title, v.thumbnail_url,
                    v.preview_url, v.duration_seconds, COALESCE(v.views, 0)::int AS views,
                    v.created_at, v.qualities, f.created_at AS added_at,
@@ -111,7 +120,7 @@ async def list_my_favourites(
                      SELECT coalesce(jsonb_agg(jsonb_build_object('id', a.id, 'name', a.name, 'slug', a.slug)), '[]'::jsonb)
                      FROM video_pornstars va
                      JOIN pornstars a ON a.id = va.pornstar_id
-                     WHERE va.video_id = v.id AND a.deleted_at IS NULL AND a.disabled = false
+                     WHERE va.video_id = v.id AND a.deleted_at IS NULL AND a.disabled = false{pornstar_gender_clause}
                    ) AS pornstars_json,
                    (
                      SELECT coalesce(jsonb_agg(jsonb_build_object('id', s.id, 'name', s.name, 'slug', s.slug)), '[]'::jsonb)
@@ -130,6 +139,7 @@ async def list_my_favourites(
             site,
             limit,
             offset,
+            *gender_params,
         )
         total = await conn.fetchval(
             """

@@ -1717,14 +1717,20 @@ async def get_video(
     pornstar_gender: str | None = Query(
         None,
         description=(
-            "Filter returned pornstars by gender (default 'all'). "
-            "Same syntax as the list endpoint."
+            "Filter returned pornstars by gender (defaults to site setting 'female,null' "
+            "for public requests, 'all' when include_disabled=true). Same syntax as the list endpoint."
         ),
     ),
     include_disabled: bool = Query(False, description="If true, allows viewing disabled videos (for admin)."),
 ) -> VideoDetail | None:
     if include_disabled and not await is_admin_request(request):
         include_disabled = False
+
+    effective_pornstar_gender = (
+        pornstar_gender
+        if pornstar_gender is not None
+        else ("all" if include_disabled else await resolve_pornstar_gender(site))
+    )
 
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -1772,7 +1778,7 @@ async def get_video(
         """
         pornstar_params: list = [video_id]
         gender_fragment, gender_params = build_gender_clause(
-            pornstar_gender, "pornstars.gender", len(pornstar_params) + 1
+            effective_pornstar_gender, "pornstars.gender", len(pornstar_params) + 1
         )
         pornstar_params.extend(gender_params)
         if gender_fragment:
