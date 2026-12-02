@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from .db import get_pool
+from .ai.tailnet import optional_viewer_id
 from ._models import (
     SearchLogRequest,
     AdClickRequest,
@@ -66,11 +67,13 @@ async def get_video_reaction_stats(video_id: int):
 
 
 @router.post("/videos/{video_id}/reaction")
-async def record_video_reaction(video_id: int, payload: VideoReactionRequest):
+async def record_video_reaction(video_id: int, payload: VideoReactionRequest, request: Request):
     pool = await get_pool()
     reaction_type = payload.reaction_type.lower()
     if reaction_type not in ("like", "dislike"):
         raise HTTPException(status_code=400, detail="Reaction must be 'like' or 'dislike'")
+
+    effective_user_id = optional_viewer_id(request) or payload.user_id
 
     async with pool.acquire() as conn:
         # Verify video exists
@@ -78,12 +81,12 @@ async def record_video_reaction(video_id: int, payload: VideoReactionRequest):
         if not v:
             raise HTTPException(status_code=404, detail="Video not found")
 
-        if payload.user_id:
+        if effective_user_id:
             # Check unique by user_id
             existing_id = await conn.fetchval(
                 "SELECT id FROM video_reactions WHERE video_id = $1 AND user_id = $2",
                 video_id,
-                payload.user_id,
+                effective_user_id,
             )
             if existing_id:
                 await conn.execute(
@@ -95,7 +98,7 @@ async def record_video_reaction(video_id: int, payload: VideoReactionRequest):
                 await conn.execute(
                     "INSERT INTO video_reactions (video_id, user_id, reaction_type) VALUES ($1, $2, $3)",
                     video_id,
-                    payload.user_id,
+                    effective_user_id,
                     reaction_type,
                 )
         elif payload.anon_id:
@@ -139,6 +142,12 @@ async def record_video_reaction(video_id: int, payload: VideoReactionRequest):
             "SELECT COUNT(*) FROM video_reactions WHERE video_id = $1 AND reaction_type = 'dislike'",
             video_id,
         )
+        p_key = f"user:{effective_user_id}" if effective_user_id else (f"anon:{payload.anon_id}" if payload.anon_id else None)
+        if p_key:
+            try:
+                await conn.execute("UPDATE user_taste_profiles SET dirty = true WHERE profile_key = $1", p_key)
+            except Exception:
+                pass
 
     return {
         "ok": True,
@@ -148,8 +157,9 @@ async def record_video_reaction(video_id: int, payload: VideoReactionRequest):
 
 
 @router.post("/videos/{video_id}/play")
-async def record_video_play(video_id: int, payload: VideoPlayRequest):
+async def record_video_play(video_id: int, payload: VideoPlayRequest, request: Request):
     pool = await get_pool()
+    effective_user_id = optional_viewer_id(request) or payload.user_id
     async with pool.acquire() as conn:
         # Verify video exists
         v = await conn.fetchval("SELECT id FROM videos WHERE id = $1", video_id)
@@ -164,7 +174,7 @@ async def record_video_play(video_id: int, payload: VideoPlayRequest):
             video_id,
             payload.site,
             payload.anon_id,
-            payload.user_id,
+            effective_user_id,
             payload.duration_watched,
             payload.completed,
         )

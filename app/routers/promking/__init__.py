@@ -45,6 +45,7 @@ from .contact import router as contact_router
 from .search import router as search_router
 from .media import router as media_router
 from .short_links import router as short_links_router
+from .ai import router as ai_router
 
 router = APIRouter(prefix="/api/promking", tags=["promking"])
 router.include_router(videos_router)
@@ -63,5 +64,6 @@ router.include_router(contact_router)
 router.include_router(search_router)
 router.include_router(media_router)
 router.include_router(short_links_router)
+router.include_router(ai_router)
 
 __all__ = ["router"]

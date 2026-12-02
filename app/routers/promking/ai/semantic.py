@@ -1,0 +1,378 @@
+"""Tailnet-only hybrid/semantic search, similar scenes, semantic suggest, and doc export."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Literal, Optional
+
+from fastapi import APIRouter, Depends, Query
+
+from .._models import Site
+from ..db import get_pool
+from ..search import suggest as suggest_searches
+from ..settings_routes import resolve_pornstar_gender
+from ..videos import build_video_filters
+from . import raggae_client
+from .hydrate import hydrate_videos_by_ids
+from .tailnet import require_tailnet
+
+router = APIRouter(tags=["promking:ai:semantic"])
+
+
+def compute_rrf(
+    lexical_ids: list[int],
+    semantic_hits: list[dict[str, Any]],
+    *,
+    k_rrf: int = 60,
+    lexical_weight: float = 1.0,
+    semantic_weight: float = 1.15,
+) -> list[tuple[int, float, Optional[float], str]]:
+    """Reciprocal Rank Fusion returning [(video_id, rrf_score, similarity, match_source)]."""
+    scores: dict[int, float] = {}
+    sim_map: dict[int, float] = {}
+    sources: dict[int, set[str]] = {}
+
+    for rank, vid in enumerate(lexical_ids, start=1):
+        scores[vid] = scores.get(vid, 0.0) + lexical_weight / (k_rrf + rank)
+        sources.setdefault(vid, set()).add("keyword")
+
+    for rank, hit in enumerate(semantic_hits, start=1):
+        vid = int(hit["video_id"])
+        sim = float(hit.get("similarity") or 0.0)
+        sim_map[vid] = sim
+        scores[vid] = scores.get(vid, 0.0) + semantic_weight / (k_rrf + rank)
+        sources.setdefault(vid, set()).add("semantic")
+
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    out: list[tuple[int, float, Optional[float], str]] = []
+    for vid, sc in ranked:
+        srcs = sources[vid]
+        label = "hybrid" if len(srcs) > 1 else next(iter(srcs))
+        out.append((vid, sc, sim_map.get(vid), label))
+    return out
+
+
+async def _lexical_search_ids(
+    *,
+    site: Site,
+    q: str,
+    studio: Optional[str],
+    pornstar: Optional[str],
+    category: Optional[str],
+    duration_min: Optional[int],
+    duration_max: Optional[int],
+    limit: int = 120,
+) -> list[int]:
+    effective_gender = await resolve_pornstar_gender(site)
+    where_sql, joins, params = build_video_filters(
+        site=site,
+        q=q,
+        pornstar=pornstar,
+        studio=studio,
+        category=category,
+        disabled="false",
+        onlyfans="false",
+        pornstar_gender=effective_gender,
+    )
+    extra_clauses: list[str] = []
+    if duration_min is not None:
+        params.append(duration_min)
+        extra_clauses.append(f"videos.duration_seconds >= ${len(params)}")
+    if duration_max is not None:
+        params.append(duration_max)
+        extra_clauses.append(f"videos.duration_seconds <= ${len(params)}")
+    if extra_clauses:
+        where_sql = f"{where_sql} AND {' AND '.join(extra_clauses)}"
+
+    params.append(limit)
+    sql = f"""
+        SELECT videos.id
+          FROM videos
+          {joins}
+         WHERE {where_sql}
+         ORDER BY videos.views DESC NULLS LAST, videos.created_at DESC
+         LIMIT ${len(params)}
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(sql, *params)
+    return [int(r["id"]) for r in rows]
+
+
+@router.get("/search")
+async def ai_search(
+    site: Site = Query(...),
+    q: str = Query(..., min_length=1),
+    mode: Literal["hybrid", "semantic", "keyword"] = Query("hybrid"),
+    rerank: bool = Query(False),
+    duration_min: Optional[int] = Query(None, ge=0),
+    duration_max: Optional[int] = Query(None, ge=0),
+    studio: Optional[str] = Query(None),
+    pornstar: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
+    limit: int = Query(48, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    _ip: str = Depends(require_tailnet),
+):
+    clean_q = q.strip()
+    effective_mode = mode
+    degraded = False
+
+    async def _run_semantic() -> list[dict[str, Any]]:
+        status_code, data = await raggae_client.post_json(
+            "/v1/promking/search",
+            {"q": clean_q, "k": 150, "site": site, "rerank": rerank},
+            timeout=12.0,
+        )
+        if status_code != 200 or not isinstance(data, dict):
+            return []
+        return data.get("results") or []
+
+    lexical_ids: list[int] = []
+    semantic_hits: list[dict[str, Any]] = []
+
+    if mode == "keyword":
+        lexical_ids = await _lexical_search_ids(
+            site=site, q=clean_q, studio=studio, pornstar=pornstar, category=category,
+            duration_min=duration_min, duration_max=duration_max, limit=200,
+        )
+    elif mode == "semantic":
+        try:
+            semantic_hits = await _run_semantic()
+        except raggae_client.RaggaeOfflineError:
+            degraded = True
+            effective_mode = "keyword"
+            lexical_ids = await _lexical_search_ids(
+                site=site, q=clean_q, studio=studio, pornstar=pornstar, category=category,
+                duration_min=duration_min, duration_max=duration_max, limit=200,
+            )
+    else:  # hybrid
+        lex_task = _lexical_search_ids(
+            site=site, q=clean_q, studio=studio, pornstar=pornstar, category=category,
+            duration_min=duration_min, duration_max=duration_max, limit=120,
+        )
+        try:
+            lexical_ids, semantic_hits = await asyncio.gather(lex_task, _run_semantic())
+        except raggae_client.RaggaeOfflineError:
+            degraded = True
+            effective_mode = "keyword"
+            lexical_ids = await lex_task
+
+    if effective_mode == "keyword":
+        ordered: list[tuple[int, Optional[float], str]] = [(vid, None, "keyword") for vid in lexical_ids]
+    elif effective_mode == "semantic":
+        ordered = [(int(h["video_id"]), float(h.get("similarity") or 0.0), "semantic") for h in semantic_hits]
+    else:
+        rrf = compute_rrf(lexical_ids, semantic_hits)
+        ordered = [(vid, sim, src) for vid, _sc, sim, src in rrf]
+
+    extra_where: list[str] = []
+    extra_params: list[Any] = []
+    if duration_min is not None:
+        extra_params.append(duration_min)
+        extra_where.append(f"videos.duration_seconds >= ${len(extra_params) + 1}")
+    if duration_max is not None:
+        extra_params.append(duration_max)
+        extra_where.append(f"videos.duration_seconds <= ${len(extra_params) + 1}")
+    if studio:
+        extra_params.append(studio)
+        extra_where.append(
+            f"EXISTS (SELECT 1 FROM video_studios vs JOIN studios s ON s.id = vs.studio_id "
+            f"WHERE vs.video_id = videos.id AND s.slug = ${len(extra_params) + 1} AND s.deleted_at IS NULL)"
+        )
+    if pornstar:
+        extra_params.append(pornstar)
+        extra_where.append(
+            f"EXISTS (SELECT 1 FROM video_pornstars vp JOIN pornstars p ON p.id = vp.pornstar_id "
+            f"WHERE vp.video_id = videos.id AND p.slug = ${len(extra_params) + 1} AND p.deleted_at IS NULL)"
+        )
+    if category:
+        extra_params.append(category)
+        extra_where.append(
+            f"EXISTS (SELECT 1 FROM video_categories vc JOIN categories c ON c.id = vc.category_id "
+            f"WHERE vc.video_id = videos.id AND c.slug = ${len(extra_params) + 1} AND c.deleted_at IS NULL)"
+        )
+
+    hydrated = await hydrate_videos_by_ids(
+        [vid for vid, _, _ in ordered],
+        site=site,
+        extra_where=extra_where,
+        extra_params=extra_params,
+    )
+
+    filtered_items: list[dict[str, Any]] = []
+    for vid, sim, src in ordered:
+        row = hydrated.get(vid)
+        if not row:
+            continue
+        item = dict(row)
+        if sim is not None:
+            item["similarity"] = round(sim, 4)
+        item["match_source"] = src
+        filtered_items.append(item)
+
+    total = len(filtered_items)
+    page_items = filtered_items[offset:offset + limit]
+    return {
+        "query": clean_q,
+        "mode": mode,
+        "effective_mode": effective_mode,
+        "degraded": degraded,
+        "total": total,
+        "items": page_items,
+    }
+
+
+@router.get("/similar/{video_id}")
+async def ai_similar(
+    video_id: int,
+    site: Site = Query(...),
+    limit: int = Query(12, ge=1, le=48),
+    _ip: str = Depends(require_tailnet),
+):
+    try:
+        status_code, data = await raggae_client.get_json(
+            f"/v1/promking/similar/{video_id}",
+            params={"k": max(limit * 3, 36), "site": site},
+            timeout=10.0,
+        )
+    except raggae_client.RaggaeOfflineError:
+        return {"video_id": video_id, "degraded": True, "items": []}
+
+    if status_code != 200 or not isinstance(data, dict):
+        return {"video_id": video_id, "degraded": True, "items": []}
+
+    hits = data.get("results") or []
+    sim_map = {int(h["video_id"]): float(h.get("similarity") or 0.0) for h in hits}
+    hydrated = await hydrate_videos_by_ids(list(sim_map.keys()), site=site)
+
+    items: list[dict[str, Any]] = []
+    for h in hits:
+        vid = int(h["video_id"])
+        if vid == video_id:
+            continue
+        row = hydrated.get(vid)
+        if row:
+            items.append({**row, "similarity": round(sim_map[vid], 4)})
+        if len(items) >= limit:
+            break
+
+    return {"video_id": video_id, "degraded": False, "items": items}
+
+
+@router.get("/suggest")
+async def ai_suggest(
+    site: Site = Query(...),
+    q: str = Query(..., min_length=1),
+    limit: int = Query(5, ge=1, le=8),
+    _ip: str = Depends(require_tailnet),
+):
+    base = await suggest_searches(site=site, q=q, limit=limit)
+    payload = base.model_dump() if hasattr(base, "model_dump") else dict(base)
+    payload["semantic_videos"] = []
+
+    clean_q = q.strip()
+    if len(clean_q) < 3:
+        return payload
+
+    try:
+        status_code, data = await raggae_client.post_json(
+            "/v1/promking/search",
+            {"q": clean_q, "k": 12, "site": site},
+            timeout=3.5,
+        )
+        if status_code == 200 and isinstance(data, dict):
+            hits = data.get("results") or []
+            if hits:
+                hydrated = await hydrate_videos_by_ids([int(h["video_id"]) for h in hits], site=site)
+                sem_vids = []
+                for h in hits:
+                    row = hydrated.get(int(h["video_id"]))
+                    if row:
+                        sem_vids.append({
+                            "id": row["id"],
+                            "slug": row["slug"],
+                            "title": row["title"],
+                            "thumbnail_url": row.get("thumbnail_url"),
+                            "similarity": round(float(h.get("similarity") or 0.0), 4),
+                        })
+                    if len(sem_vids) >= 4:
+                        break
+                payload["semantic_videos"] = sem_vids
+    except raggae_client.RaggaeOfflineError:
+        pass
+
+    return payload
+
+
+@router.get("/export-docs")
+async def ai_export_docs(
+    cursor_id: int = Query(0, ge=0),
+    limit: int = Query(500, ge=1, le=1000),
+    updated_since: Optional[str] = Query(None),
+    _ip: str = Depends(require_tailnet),
+):
+    """Export active video metadata documents for vault-raggae embedding backfill."""
+    params: list[Any] = [cursor_id, limit]
+    where_extra = ""
+    if updated_since:
+        params.append(updated_since)
+        where_extra = "AND v.updated_at >= $3::timestamptz"
+
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT v.id,
+                   v.title,
+                   v.description,
+                   v.is_onlyfans,
+                   (SELECT array_agg(DISTINCT s.name) FROM video_studios vs JOIN studios s ON s.id = vs.studio_id WHERE vs.video_id = v.id AND s.deleted_at IS NULL AND s.disabled = false) AS studios,
+                   (SELECT array_agg(DISTINCT p.name) FROM video_pornstars vp JOIN pornstars p ON p.id = vp.pornstar_id WHERE vp.video_id = v.id AND p.deleted_at IS NULL AND p.disabled = false) AS pornstars,
+                   (SELECT array_agg(DISTINCT c.name) FROM video_categories vc JOIN categories c ON c.id = vc.category_id WHERE vc.video_id = v.id AND c.deleted_at IS NULL AND c.disabled = false) AS categories,
+                   (SELECT vrs.data FROM vault_raggae_scenes vrs WHERE vrs.video_id = v.id LIMIT 1) AS scene_data
+              FROM videos v
+             WHERE v.id > $1
+               AND v.disabled_at IS NULL
+               AND v.is_onlyfans = false
+               {where_extra}
+             ORDER BY v.id ASC
+             LIMIT $2
+            """,
+            *params,
+        )
+
+    items = []
+    next_cursor = cursor_id
+    for r in rows:
+        vid = int(r["id"])
+        next_cursor = max(next_cursor, vid)
+        parts = [str(r["title"] or "").strip()]
+        studios = [s for s in (r["studios"] or []) if s]
+        pornstars = [p for p in (r["pornstars"] or []) if p]
+        categories = [c for c in (r["categories"] or []) if c]
+        if studios:
+            parts.append("Studios: " + ", ".join(studios))
+        if pornstars:
+            parts.append("Performers: " + ", ".join(pornstars))
+        if categories:
+            parts.append("Categories: " + ", ".join(categories))
+        desc = str(r["description"] or "").strip()
+        if desc:
+            parts.append(desc[:1000])
+        sdata = r["scene_data"]
+        if isinstance(sdata, dict):
+            synopsis = str(sdata.get("description") or "").strip()
+            if synopsis and synopsis != desc:
+                parts.append(synopsis[:800])
+            tags = [t.get("name") for t in (sdata.get("tags") or []) if isinstance(t, dict) and t.get("name")]
+            if tags:
+                parts.append("Tags: " + ", ".join(str(t) for t in tags[:25]))
+
+        items.append({
+            "video_id": vid,
+            "sites": ["fxv", "oneporn", "sexyprn"],
+            "text": "\n".join(p for p in parts if p),
+        })
+
+    return {"items": items, "next_cursor": next_cursor, "has_more": len(rows) == limit}
