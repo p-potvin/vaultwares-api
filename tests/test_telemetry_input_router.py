@@ -199,7 +199,10 @@ def test_kpi_signals_derive_focus_typing_pointer_rhythm_and_reliability():
     assert kpis["pointer"]["hotspot_top_share"] == 0.75
     assert kpis["rhythm"]["best_hour_utc"] == 15
     assert kpis["rhythm"]["best_day"] == "2026-06-07"
-    assert kpis["reliability"]["data_coverage_percent"] == 1.67
+    assert totals["longest_active_block_seconds"] == 600.0
+    assert totals["spool_backlog_batches"] == 3.0
+    assert kpis["reliability"]["idle_minutes"] == 57
+    assert kpis["reliability"]["data_coverage_percent"] == 49.17
     assert kpis["reliability"]["batch_lag_minutes"] == 5.0
     assert kpis["reliability"]["spool_backlog_batches"] == 3
 

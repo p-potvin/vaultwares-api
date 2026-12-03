@@ -270,13 +270,27 @@ def _row_dt(row: Any, key: str) -> datetime | None:
 # request path; they remain as executable documentation of the intended
 # semantics and are covered by tests/test_telemetry_input_router.py. Any change
 # to the SQL aggregation should be mirrored here, and vice versa.
+MAX_AGG_METRICS = {
+    "longest_active_block_seconds",
+    "longest_focus_streak_seconds",
+    "rest_gap_seconds_max",
+    "current_focus_streak_seconds",
+    "spool_backlog_batches",
+    "spool_backlog_bytes",
+}
+
+
 def _sum_numeric_metrics(rows: Iterable[Any]) -> Dict[str, float]:
     totals: Dict[str, float] = {}
     for row in rows:
         metrics = _as_dict(row["metrics"])
         for key, value in metrics.items():
             if isinstance(value, (int, float)):
-                totals[key] = totals.get(key, 0.0) + float(value)
+                v = float(value)
+                if key in MAX_AGG_METRICS:
+                    totals[key] = max(totals.get(key, v), v)
+                else:
+                    totals[key] = totals.get(key, 0.0) + v
     return totals
 
 
@@ -369,6 +383,7 @@ def _kpi_signals(
     late_night_minutes: float | None = None,
     weekly_consistency: float | None = None,
     ramp_up_minutes: float | None = None,
+    idle_minutes: int | None = None,
 ) -> Dict[str, Any]:
     """Derive KPI signals.
 
@@ -413,6 +428,21 @@ def _kpi_signals(
         sample_count = len(rows_list)
     if expected_minutes is None:
         expected_minutes = max(1, hours * 60)
+    if idle_minutes is None:
+        # Pure-Python fallback: count interior idle minutes between consecutive
+        # active minute buckets (excluding the 2 boundary minutes per gap so
+        # 1-2 min gaps do not count as idle).
+        buckets = sorted({
+            ts.replace(second=0, microsecond=0)
+            for row in rows_list
+            if (ts := (_row_dt(row, "bucket_start") or _row_dt(row, "timestamp") or _row_dt(row, "received_at"))) is not None
+        })
+        idle_minutes = 0
+        for i in range(1, len(buckets)):
+            gap_min = int((buckets[i] - buckets[i - 1]).total_seconds() // 60) - 1
+            if gap_min >= 3:
+                idle_minutes += gap_min - 2
+    accounted_minutes = min(expected_minutes, sample_count + max(0, int(idle_minutes)))
     if hotspot_peak is None:
         hotspot_peak = _hotspot_peak(rows_list)
     if hotspot_total is None:
@@ -471,8 +501,9 @@ def _kpi_signals(
         "reliability": {
             # Bounded by definition: it is a share of the window. Clamped so a
             # boundary rounding artefact can never surface as >100% again.
-            "data_coverage_percent": round(min(100.0, (sample_count / expected_minutes) * 100.0), 2),
-            "missing_minutes_estimate": max(0, expected_minutes - sample_count),
+            "data_coverage_percent": round(min(100.0, (accounted_minutes / expected_minutes) * 100.0), 2),
+            "missing_minutes_estimate": max(0, expected_minutes - accounted_minutes),
+            "idle_minutes": max(0, int(idle_minutes)),
             "batch_lag_minutes": round(lag_minutes, 2),
             "spool_backlog_batches": int(peak("spool_backlog_batches")),
             "spool_backlog_bytes": int(peak("spool_backlog_bytes")),
@@ -673,9 +704,42 @@ async def get_input_summary(hours: int = 24) -> Dict[str, Any]:
             """,
             since,
         )
+        # Surrounded idle minutes: interior minutes between consecutive active
+        # minute_rollup buckets (only gaps >= 3 min so 1-2 min gaps count as 0),
+        # plus trailing gap from the last bucket to generated_at if >= 3 min.
+        idle_row = await conn.fetchrow(
+            f"""
+            WITH buckets AS (
+                SELECT DISTINCT date_trunc('minute', {_EVENT_TS_SQL}) AS b
+                FROM input_events
+                WHERE {_EVENT_TS_SQL} >= $1
+                  AND event_type = 'minute_rollup'
+            ),
+            gaps AS (
+                SELECT b,
+                       LAG(b) OVER (ORDER BY b) AS prev_b
+                FROM buckets
+            ),
+            interior AS (
+                SELECT COALESCE(SUM(
+                    GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (b - prev_b)) / 60.0) - 1 - 2)
+                ), 0)::bigint AS mins,
+                MAX(b) AS last_b
+                FROM gaps
+            )
+            SELECT mins + GREATEST(0, FLOOR(EXTRACT(EPOCH FROM ($2 - COALESCE(last_b, $2))) / 60.0) - 1 - 2)::bigint AS idle_minutes
+            FROM interior
+            """,
+            since,
+            generated_at,
+        )
 
-    totals = {row["name"]: float(row["total"] or 0) for row in metric_rows}
     peaks = {row["name"]: float(row["peak"] or 0) for row in metric_rows}
+    totals = {
+        row["name"]: (peaks[row["name"]] if row["name"] in MAX_AGG_METRICS else float(row["total"] or 0))
+        for row in metric_rows
+    }
+    idle_minutes = int((idle_row["idle_minutes"] if idle_row else 0) or 0)
 
     covered_minutes = int(span["covered_minutes"] or 0) if span else 0
     active_days = int(span["active_days"] or 0) if span else 0
@@ -773,6 +837,7 @@ async def get_input_summary(hours: int = 24) -> Dict[str, Any]:
             late_night_minutes=late_night_minutes,
             weekly_consistency=weekly_consistency,
             ramp_up_minutes=ramp_up_minutes,
+            idle_minutes=idle_minutes,
         ),
         "events": [
             {
