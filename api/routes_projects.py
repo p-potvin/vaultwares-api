@@ -56,76 +56,101 @@ async def sync_commits_task(token: str):
         "Accept": "application/vnd.github.v3+json",
         "X-GitHub-Api-Version": "2022-11-28"
     }
-    
+
     projects = await ProjectAlias.filter(isDeleted=False, isFork=False, owner__not_isnull=True, newRemote__not_isnull=True)
-    
+    total_inserted = 0
+    projects_checked = 0
+
     async with httpx.AsyncClient(timeout=30.0) as client:
         for p in projects:
+            projects_checked += 1
             owner_repo = p.newRemote
             logger.info(f"Syncing commits for {owner_repo}")
-            
-            url = f"https://api.github.com/repos/{owner_repo}/commits?since=2026-03-11T00:00:00Z&per_page=100"
-            commits_to_process = []
-            page = 1
-            while True:
-                resp = await client.get(f"{url}&page={page}", headers=headers)
-                if resp.status_code != 200:
-                    break
-                data = resp.json()
-                if not data:
-                    break
-                for c in data:
-                    commits_to_process.append(c["sha"])
-                page += 1
-            
-            if not commits_to_process:
-                continue
-                
-            existing_commits = await ProjectCommit.filter(hash__in=commits_to_process).values_list("hash", flat=True)
-            existing_set = set(existing_commits)
-            new_commits = [sha for sha in commits_to_process if sha not in existing_set]
-            
-            for sha in new_commits:
-                detail_resp = await client.get(f"https://api.github.com/repos/{owner_repo}/commits/{sha}", headers=headers)
-                if detail_resp.status_code != 200:
+            try:
+                url = f"https://api.github.com/repos/{owner_repo}/commits?since=2026-03-11T00:00:00Z&per_page=100"
+                commits_to_process = []
+                page = 1
+                while True:
+                    resp = await client.get(f"{url}&page={page}", headers=headers)
+                    if resp.status_code != 200:
+                        remaining = resp.headers.get("X-RateLimit-Remaining")
+                        logger.warning(
+                            f"GitHub commits list failed for {owner_repo} (status={resp.status_code}, rate_remaining={remaining})"
+                        )
+                        if resp.status_code in (403, 429) and remaining == "0":
+                            logger.warning("GitHub API rate limit exhausted; stopping sync_commits_task early.")
+                            return
+                        break
+                    data = resp.json()
+                    if not data:
+                        break
+                    for c in data:
+                        commits_to_process.append(c["sha"])
+                    page += 1
+
+                if not commits_to_process:
                     continue
-                detail = detail_resp.json()
-                
-                raw_ins = detail.get("stats", {}).get("additions", 0)
-                raw_del = detail.get("stats", {}).get("deletions", 0)
-                
-                clean_ins = 0
-                clean_del = 0
-                files_changed = 0
-                
-                for f in detail.get("files", []):
-                    filename = f.get("filename", "")
-                    files_changed += 1
-                    if not EXCLUDE_PATH_REGEX.search(filename):
-                        clean_ins += f.get("additions", 0)
-                        clean_del += f.get("deletions", 0)
-                        
-                date_str = detail["commit"]["author"]["date"]
-                author_name = detail["commit"]["author"]["name"]
-                message = detail["commit"]["message"]
-                
-                try:
-                    dt = datetime.strptime(date_str, "%Y-%m-%dT%H:%M:%SZ")
-                except:
-                    dt = datetime.now()
-                    
-                await ProjectCommit.create(
-                    hash=sha,
-                    project=p,
-                    date=dt,
-                    author=author_name,
-                    message=message,
-                    raw_insertions=raw_ins,
-                    raw_deletions=raw_del,
-                    clean_insertions=clean_ins,
-                    clean_deletions=clean_del,
-                    files_changed=files_changed
-                )
+
+                existing_commits = await ProjectCommit.filter(hash__in=commits_to_process).values_list("hash", flat=True)
+                existing_set = set(existing_commits)
+                new_commits = [sha for sha in commits_to_process if sha not in existing_set]
+
+                for sha in new_commits:
+                    detail_resp = await client.get(f"https://api.github.com/repos/{owner_repo}/commits/{sha}", headers=headers)
+                    if detail_resp.status_code != 200:
+                        remaining = detail_resp.headers.get("X-RateLimit-Remaining")
+                        logger.warning(
+                            f"GitHub commit detail failed for {owner_repo}@{sha[:7]} (status={detail_resp.status_code}, rate_remaining={remaining})"
+                        )
+                        if detail_resp.status_code in (403, 429) and remaining == "0":
+                            logger.warning("GitHub API rate limit exhausted; stopping sync_commits_task early.")
+                            return
+                        continue
+                    detail = detail_resp.json()
+
+                    raw_ins = detail.get("stats", {}).get("additions", 0)
+                    raw_del = detail.get("stats", {}).get("deletions", 0)
+
+                    clean_ins = 0
+                    clean_del = 0
+                    files_changed = 0
+
+                    for f in detail.get("files", []):
+                        filename = f.get("filename", "")
+                        files_changed += 1
+                        if not EXCLUDE_PATH_REGEX.search(filename):
+                            clean_ins += f.get("additions", 0)
+                            clean_del += f.get("deletions", 0)
+
+                    date_str = detail["commit"]["author"]["date"]
+                    author_name = detail["commit"]["author"]["name"]
+                    message = detail["commit"]["message"]
+
+                    try:
+                        dt = datetime.strptime(date_str, "%Y-%m-%dT%H:%M:%SZ")
+                    except Exception:
+                        dt = datetime.now()
+
+                    _, created = await ProjectCommit.get_or_create(
+                        hash=sha,
+                        defaults={
+                            "project": p,
+                            "date": dt,
+                            "author": author_name,
+                            "message": message,
+                            "raw_insertions": raw_ins,
+                            "raw_deletions": raw_del,
+                            "clean_insertions": clean_ins,
+                            "clean_deletions": clean_del,
+                            "files_changed": files_changed,
+                        },
+                    )
+                    if created:
+                        total_inserted += 1
+            except Exception as exc:
+                logger.exception(f"Error syncing commits for {owner_repo}: {exc}")
+
+    logger.info(f"sync_commits_task complete: projects_checked={projects_checked}, total_inserted={total_inserted}")
 
 
 @router.get("/commits/stats")
@@ -169,31 +194,34 @@ async def sync_github_projects(background_tasks: BackgroundTasks):
     }
 
     targets = [
-        {"name": "p-potvin", "type": "users"},
-        {"name": "Prom-King", "type": "orgs"},
-        {"name": "VaultWares", "type": "orgs"}
+        {"name": "p-potvin", "url": "https://api.github.com/user/repos?affiliation=owner&visibility=all&per_page=100"},
+        {"name": "Prom-King", "url": "https://api.github.com/orgs/Prom-King/repos?type=all&per_page=100"},
+        {"name": "VaultWares", "url": "https://api.github.com/orgs/VaultWares/repos?type=all&per_page=100"},
     ]
 
-    fetched_repos = []
-    
+    fetched_map = {}
+    any_target_failed = False
+
     async with httpx.AsyncClient() as client:
         for target in targets:
-            url = f"https://api.github.com/{target['type']}/{target['name']}/repos?per_page=100"
+            url = target["url"]
             page = 1
             while True:
                 response = await client.get(f"{url}&page={page}", headers=headers)
                 if response.status_code != 200:
-                    logger.error(f"Failed to fetch {target['name']}: {response.text}")
+                    logger.error(f"Failed to fetch {target['name']}: {response.status_code} {response.text}")
+                    any_target_failed = True
                     break
-                
+
                 repos = response.json()
                 if not repos:
                     break
-                    
-                fetched_repos.extend(repos)
+
+                for r in repos:
+                    fetched_map[r["node_id"]] = r
                 page += 1
 
-    fetched_map = {r["node_id"]: r for r in fetched_repos}
+    fetched_repos = list(fetched_map.values())
     existing_projects = await ProjectAlias.all()
     existing_repo_ids = {p.repoId: p for p in existing_projects if p.repoId}
     
@@ -249,31 +277,48 @@ async def sync_github_projects(background_tasks: BackgroundTasks):
         else:
             canonical_name = name
             clash = await ProjectAlias.get_or_none(canonical=canonical_name)
-            if clash:
-                canonical_name = full_name
-                
-            logger.info(f"Adding new repository: {canonical_name}")
-            await ProjectAlias.create(
-                canonical=canonical_name,
-                repoId=repo_id,
-                owner=owner,
-                isPrivate=is_private,
-                aliases=[],
-                newRemote=full_name,
-                isDeleted=is_archived,
-                isFork=is_fork,
-                deletedAt=now if is_archived else None
-            )
-            new_added += 1
-
-    for p in existing_projects:
-        if p.repoId and p.repoId not in fetched_map:
-            if not p.isDeleted:
-                logger.info(f"Repository {p.canonical} not found on GitHub, marking as deleted.")
-                p.isDeleted = True
-                p.deletedAt = now
-                await p.save()
+            if clash and clash.repoId is None:
+                logger.info(f"Linking existing alias {canonical_name} to {full_name}")
+                clash.repoId = repo_id
+                clash.owner = owner
+                clash.isPrivate = is_private
+                clash.newRemote = full_name
+                clash.isDeleted = is_archived
+                clash.isFork = is_fork
+                clash.deletedAt = now if is_archived else None
+                await clash.save()
+                existing_repo_ids[repo_id] = clash
                 updates_made += 1
+            else:
+                if clash:
+                    canonical_name = full_name
+
+                logger.info(f"Adding new repository: {canonical_name}")
+                created = await ProjectAlias.create(
+                    canonical=canonical_name,
+                    repoId=repo_id,
+                    owner=owner,
+                    isPrivate=is_private,
+                    aliases=[],
+                    newRemote=full_name,
+                    isDeleted=is_archived,
+                    isFork=is_fork,
+                    deletedAt=now if is_archived else None
+                )
+                existing_repo_ids[repo_id] = created
+                new_added += 1
+
+    if not any_target_failed:
+        for p in existing_projects:
+            if p.repoId and p.repoId not in fetched_map:
+                if not p.isDeleted:
+                    logger.info(f"Repository {p.canonical} not found on GitHub, marking as deleted.")
+                    p.isDeleted = True
+                    p.deletedAt = now
+                    await p.save()
+                    updates_made += 1
+    else:
+        logger.warning("Skipping isDeleted sweep because one or more GitHub repo list requests failed.")
 
     background_tasks.add_task(sync_commits_task, token)
     return {"status": "success", "new": new_added, "updated": updates_made, "total_fetched": len(fetched_repos)}

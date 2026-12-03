@@ -43,8 +43,8 @@ async def ingest_events(batch: AgentLedgerBatch, request: Request) -> Dict[str, 
 
 
 @router.get("/changes")
-async def changes(limit: int = Query(500, ge=1, le=2000)) -> Dict[str, Any]:
-    return await get_agent_changes(limit=limit)
+async def changes(limit: int = Query(500, ge=1, le=2000), offset: int = Query(0, ge=0)) -> Dict[str, Any]:
+    return await get_agent_changes(limit=limit, offset=offset)
 
 
 @router.get("/work-impact")
@@ -62,6 +62,7 @@ async def events_search(
     mcp_server: Optional[str] = None,
     date: Optional[str] = None,
     limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ) -> Dict[str, Any]:
     return await search_agent_ledger_events(
         q=q,
@@ -72,4 +73,5 @@ async def events_search(
         mcp_server=mcp_server,
         date=date,
         limit=limit,
+        offset=offset,
     )

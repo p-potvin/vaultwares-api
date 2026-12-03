@@ -933,10 +933,10 @@ async def work_impact() -> Dict[str, Any]:
 
 
 @router.get("/changes")
-async def changes(limit: int = Query(500, ge=1, le=2000)) -> Dict[str, Any]:
+async def changes(limit: int = Query(100, ge=1, le=2000), offset: int = Query(0, ge=0)) -> Dict[str, Any]:
     from app.routers.telemetry.agent_ledger_db import get_agent_changes
 
-    return _sanitize(await get_agent_changes(limit=limit))
+    return _sanitize(await get_agent_changes(limit=limit, offset=offset))
 
 
 @router.get("/logging/kiwi")
@@ -1077,7 +1077,8 @@ async def events_search(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     ok: Optional[str] = None,
-    limit: int = Query(40, ge=1, le=100),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ) -> Dict[str, Any]:
     filters = {
         "project": project,
@@ -1107,6 +1108,7 @@ async def events_search(
             start_date=start_date,
             end_date=end_date,
             limit=limit,
+            offset=offset,
         )
         raw_items = agent_result.get("items") if isinstance(agent_result.get("items"), list) else []
         agent_items = [
@@ -1119,7 +1121,8 @@ async def events_search(
             if isinstance(item, dict)
         ]
     if source in {"all", "health-ledger"}:
-        health_items = _health_search_items(filters, q, start_date, end_date, limit)
+        health_all = _health_search_items(filters, q, start_date, end_date, offset + limit)
+        health_items = health_all[offset : offset + limit]
     items = sorted(
         agent_items + health_items,
         key=lambda item: str(item.get("timestamp") or ""),

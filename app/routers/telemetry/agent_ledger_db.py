@@ -181,9 +181,11 @@ async def store_agent_ledger_events(events: Iterable[Dict[str, Any]]) -> Dict[st
     return {"received": received, "inserted": inserted, "duplicates": duplicates}
 
 
-async def get_agent_changes(limit: int = 500) -> Dict[str, Any]:
+async def get_agent_changes(limit: int = 500, offset: int = 0) -> Dict[str, Any]:
     if os.environ.get("VW_TELEMETRY_AUTO_SCHEMA", "1") == "1":
         await ensure_agent_ledger_schema()
+    safe_limit = max(1, min(limit, 2000))
+    safe_offset = max(0, offset)
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
@@ -191,15 +193,19 @@ async def get_agent_changes(limit: int = 500) -> Dict[str, Any]:
             SELECT raw
             FROM agent_ledger_events
             ORDER BY COALESCE(created_at, ingested_at) DESC, id DESC
-            LIMIT $1
+            LIMIT $1 OFFSET $2
             """,
-            max(1, min(limit, 2000)),
+            safe_limit,
+            safe_offset,
         )
     events = [_raw_to_change_event(_as_dict(row["raw"])) for row in rows]
     return {
         "source": "vaultwares-api",
         "status": "ok" if events else "empty",
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": len(events) == safe_limit,
         "events": events,
     }
 
@@ -214,9 +220,12 @@ async def search_agent_ledger_events(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     limit: int = 100,
+    offset: int = 0,
 ) -> Dict[str, Any]:
     if os.environ.get("VW_TELEMETRY_AUTO_SCHEMA", "1") == "1":
         await ensure_agent_ledger_schema()
+    safe_limit = max(1, min(limit, 500))
+    safe_offset = max(0, offset)
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
@@ -244,7 +253,7 @@ async def search_agent_ledger_events(
               AND ($7::text IS NULL OR created_at::date >= $7::date)
               AND ($8::text IS NULL OR created_at::date <= $8::date)
             ORDER BY COALESCE(created_at, ingested_at) DESC, id DESC
-            LIMIT $9
+            LIMIT $9 OFFSET $10
             """,
             q,
             project,
@@ -254,10 +263,11 @@ async def search_agent_ledger_events(
             mcp_server,
             start_date,
             end_date,
-            max(1, min(limit, 500)),
+            safe_limit,
+            safe_offset,
         )
     items = [_raw_to_change_event(_as_dict(row["raw"])) for row in rows]
-    return {"query": q, "count": len(items), "items": items}
+    return {"query": q, "count": len(items), "has_more": len(items) == safe_limit, "items": items}
 
 
 async def get_agent_work_impact() -> Dict[str, Any]:
@@ -371,7 +381,7 @@ async def get_agent_work_impact() -> Dict[str, Any]:
 
     commit_samples = []
     try:
-        commits = await ProjectCommit.all().prefetch_related("project").order_by("-date").limit(10000)
+        commits = await ProjectCommit.all().prefetch_related("project").order_by("-date").limit(50000)
         for c in commits:
             commit_samples.append({
                 "project": c.project_id,

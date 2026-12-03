@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -279,12 +280,49 @@ def _where(days: Optional[int], filters: Optional[Dict[str, Any]] = None) -> Tup
     return ("WHERE " + " AND ".join(clauses) if clauses else ""), params
 
 
-async def _group(conn, column: str, where: str, params: Sequence[Any], limit: int = 40) -> List[Dict[str, Any]]:
-    """Runs + tokens + cost + failure count + median latency, grouped one way.
+_CACHE_TTL_SECONDS = 60.0
+_READ_CACHE: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
 
-    Percentiles are computed here rather than in the client because the raw
-    duration column is the one thing we never ship to the browser.
+
+def _cache_key(kind: str, days: Optional[int], filters: Optional[Dict[str, Any]], extra: Any = None) -> Tuple[Any, ...]:
+    norm_filters = tuple(sorted((k, v) for k, v in (filters or {}).items() if v))
+    return (kind, days, norm_filters, extra)
+
+
+def _cache_get(key: Tuple[Any, ...]) -> Optional[Dict[str, Any]]:
+    entry = _READ_CACHE.get(key)
+    if not entry:
+        return None
+    expires_at, payload = entry
+    if time.monotonic() > expires_at:
+        _READ_CACHE.pop(key, None)
+        return None
+    return payload
+
+
+def _cache_set(key: Tuple[Any, ...], payload: Dict[str, Any]) -> Dict[str, Any]:
+    _READ_CACHE[key] = (time.monotonic() + _CACHE_TTL_SECONDS, payload)
+    return payload
+
+
+async def _group(
+    conn,
+    column: str,
+    where: str,
+    params: Sequence[Any],
+    limit: int = 40,
+    include_percentiles: bool = False,
+) -> List[Dict[str, Any]]:
+    """Runs + tokens + cost + failure count + optional median/p95 latency, grouped one way.
+
+    Percentiles require sorting duration_ms across the whole group; only compute
+    them for tables that actually display them (e.g. by_model).
     """
+    pct_sql = (
+        "percentile_cont(ARRAY[0.5, 0.95]) WITHIN GROUP (ORDER BY duration_ms) AS dur_pcts"
+        if include_percentiles
+        else "NULL::double precision[] AS dur_pcts"
+    )
     rows = await conn.fetch(
         f"""
         SELECT COALESCE({column}, 'unknown') AS key,
@@ -292,8 +330,7 @@ async def _group(conn, column: str, where: str, params: Sequence[Any], limit: in
                count(*) FILTER (WHERE status <> 'ok') AS failures,
                COALESCE(sum(total_tokens), 0) AS tokens,
                COALESCE(sum(cost_usd), 0) AS cost_usd,
-               percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50_ms,
-               percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms,
+               {pct_sql},
                avg(tokens_per_second) AS avg_tps,
                max(started_at) AS latest
         FROM ai_runs
@@ -304,15 +341,26 @@ async def _group(conn, column: str, where: str, params: Sequence[Any], limit: in
         """,
         *params,
     )
-    return [dict(r) for r in rows]
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        pcts = d.pop("dur_pcts", None)
+        d["p50_ms"] = pcts[0] if pcts and len(pcts) > 0 else None
+        d["p95_ms"] = pcts[1] if pcts and len(pcts) > 1 else None
+        out.append(d)
+    return out
 
 
 async def get_summary(days: Optional[int] = None, filters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    ck = _cache_key("summary", days, filters)
+    cached = _cache_get(ck)
+    if cached is not None:
+        return cached
     await ensure_schema()
     where, params = _where(days, filters)
     pool = await get_pool()
     async with pool.acquire() as conn:
-        totals = await conn.fetchrow(
+        totals_row = await conn.fetchrow(
             f"""
             SELECT count(*) AS runs,
                    count(*) FILTER (WHERE status = 'ok') AS ok,
@@ -331,11 +379,8 @@ async def get_summary(days: Optional[int] = None, filters: Optional[Dict[str, An
                    COALESCE(sum(cost_usd), 0) AS cost_usd,
                    COALESCE(sum(duration_ms) / 1000.0, 0) AS compute_seconds,
                    avg(duration_ms) AS avg_ms,
-                   percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50_ms,
-                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms,
-                   percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms) AS p99_ms,
-                   percentile_cont(0.5) WITHIN GROUP (ORDER BY ttft_ms) AS p50_ttft_ms,
-                   percentile_cont(0.95) WITHIN GROUP (ORDER BY ttft_ms) AS p95_ttft_ms,
+                   percentile_cont(ARRAY[0.5, 0.95, 0.99]) WITHIN GROUP (ORDER BY duration_ms) AS dur_pcts,
+                   percentile_cont(ARRAY[0.5, 0.95]) WITHIN GROUP (ORDER BY ttft_ms) AS ttft_pcts,
                    percentile_cont(0.5) WITHIN GROUP (ORDER BY queue_ms) AS p50_queue_ms,
                    avg(tokens_per_second) AS avg_tps,
                    max(vram_peak_mb) AS peak_vram_mb,
@@ -347,21 +392,36 @@ async def get_summary(days: Optional[int] = None, filters: Optional[Dict[str, An
             """,
             *params,
         )
-        return {
-            "totals": dict(totals) if totals else {},
+        totals_dict: Dict[str, Any] = {}
+        if totals_row:
+            totals_dict = dict(totals_row)
+            dur_pcts = totals_dict.pop("dur_pcts", None)
+            ttft_pcts = totals_dict.pop("ttft_pcts", None)
+            totals_dict["p50_ms"] = dur_pcts[0] if dur_pcts and len(dur_pcts) > 0 else None
+            totals_dict["p95_ms"] = dur_pcts[1] if dur_pcts and len(dur_pcts) > 1 else None
+            totals_dict["p99_ms"] = dur_pcts[2] if dur_pcts and len(dur_pcts) > 2 else None
+            totals_dict["p50_ttft_ms"] = ttft_pcts[0] if ttft_pcts and len(ttft_pcts) > 0 else None
+            totals_dict["p95_ttft_ms"] = ttft_pcts[1] if ttft_pcts and len(ttft_pcts) > 1 else None
+        result = {
+            "totals": totals_dict,
             "by_provider": await _group(conn, "provider", where, params),
             "by_runtime": await _group(conn, "runtime", where, params),
-            "by_model": await _group(conn, "model", where, params, limit=25),
+            "by_model": await _group(conn, "model", where, params, limit=25, include_percentiles=True),
             "by_task": await _group(conn, "task", where, params),
             "by_host": await _group(conn, "host", where, params),
             "by_project": await _group(conn, "project", where, params, limit=25),
             "by_status": await _group(conn, "status", where, params),
         }
+        return _cache_set(ck, result)
 
 
 async def get_timeline(
     bucket: str = "day", days: int = 30, filters: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
+    ck = _cache_key("timeline", days, filters, bucket)
+    cached = _cache_get(ck)
+    if cached is not None:
+        return cached
     await ensure_schema()
     # Whitelisted: this value is interpolated into the SQL, never parameterised.
     if bucket not in {"hour", "day", "week", "month"}:
@@ -377,8 +437,8 @@ async def get_timeline(
                    count(*) FILTER (WHERE status <> 'ok') AS failures,
                    COALESCE(sum(total_tokens), 0) AS tokens,
                    COALESCE(sum(cost_usd), 0) AS cost_usd,
-                   percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50_ms,
-                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms
+                   NULL::double precision AS p50_ms,
+                   NULL::double precision AS p95_ms
             FROM ai_runs
             {where}
             GROUP BY 1, 2
@@ -387,7 +447,7 @@ async def get_timeline(
             """,
             *params,
         )
-    return {"bucket": bucket, "points": [dict(r) for r in rows]}
+    return _cache_set(ck, {"bucket": bucket, "points": [dict(r) for r in rows]})
 
 
 async def get_latency_histogram(

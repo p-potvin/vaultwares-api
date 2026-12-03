@@ -133,6 +133,7 @@ CREATE TABLE IF NOT EXISTS ai_runs (
 -- the table is append-only, so it stays tiny next to a btree over the same data.
 CREATE INDEX IF NOT EXISTS idx_ai_runs_started_brin ON ai_runs USING BRIN (started_at);
 CREATE INDEX IF NOT EXISTS idx_ai_runs_started ON ai_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_runs_started_active ON ai_runs(started_at DESC) WHERE task IS NULL OR task <> 'residency';
 CREATE INDEX IF NOT EXISTS idx_ai_runs_provider ON ai_runs(provider);
 CREATE INDEX IF NOT EXISTS idx_ai_runs_runtime ON ai_runs(runtime);
 CREATE INDEX IF NOT EXISTS idx_ai_runs_model ON ai_runs(model);
