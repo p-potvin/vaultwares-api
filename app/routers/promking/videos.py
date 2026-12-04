@@ -719,6 +719,12 @@ async def batch_merge_videos(payload: BatchVideoMergeRequest) -> BatchVideoMerge
                 primary_id,
                 found_ids,
             )
+            # Catalog scene links follow the merge (they were left on the disabled secondaries before)
+            await conn.execute(
+                "UPDATE vault_raggae_scenes SET video_id = $1 WHERE video_id = ANY($2::int[])",
+                primary_id,
+                found_ids,
+            )
 
             # Transfer video sites
             await conn.execute(
@@ -946,6 +952,8 @@ async def merge_single_cluster(
         """,
         found_ids,
     )
+    # catalog scene links follow the merge (they were left on the disabled secondaries before)
+    await conn.execute("UPDATE vault_raggae_scenes SET video_id = $1 WHERE video_id = ANY($2::int[])", primary_id, found_ids)
     await conn.execute("UPDATE short_links SET video_id = $1 WHERE video_id = ANY($2::int[])", primary_id, found_ids)
 
     # Transfer Favourites (preventing collision on user_id/anon_id)

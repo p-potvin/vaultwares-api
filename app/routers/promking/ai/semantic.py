@@ -13,6 +13,7 @@ from ..search import suggest as suggest_searches
 from ..settings_routes import resolve_pornstar_gender
 from ..videos import build_video_filters
 from . import raggae_client
+from .docs import ALL_SITES, build_video_doc
 from .hydrate import hydrate_videos_by_ids
 from .tailnet import require_tailnet
 
@@ -104,7 +105,7 @@ async def ai_search(
     site: Site = Query(...),
     q: str = Query(..., min_length=1),
     mode: Literal["hybrid", "semantic", "keyword"] = Query("hybrid"),
-    rerank: bool = Query(False),
+    rerank: bool = Query(True, description="Rerank the top semantic hits (Qwen3-Reranker on vault-raggae); on by default since Fri 04 Dec 2026."),
     duration_min: Optional[int] = Query(None, ge=0),
     duration_max: Optional[int] = Query(None, ge=0),
     studio: Optional[str] = Query(None),
@@ -278,7 +279,7 @@ async def ai_suggest(
     try:
         status_code, data = await raggae_client.post_json(
             "/v1/promking/search",
-            {"q": clean_q, "k": 12, "site": site},
+            {"q": clean_q, "k": 12, "site": site, "rerank": False},  # typeahead: latency over precision
             timeout=3.5,
         )
         if status_code == 200 and isinstance(data, dict):
@@ -320,7 +321,10 @@ async def ai_export_docs(
         where_extra = "AND v.updated_at >= $3::timestamptz"
 
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction(readonly=True):
+        # Prod DB: bounded read-only page; never waits on (or holds) row locks for long.
+        await conn.execute("SET LOCAL statement_timeout = '20s'")
+        await conn.execute("SET LOCAL lock_timeout = '2s'")
         rows = await conn.fetch(
             f"""
             SELECT v.id,
@@ -347,32 +351,17 @@ async def ai_export_docs(
     for r in rows:
         vid = int(r["id"])
         next_cursor = max(next_cursor, vid)
-        parts = [str(r["title"] or "").strip()]
-        studios = [s for s in (r["studios"] or []) if s]
-        pornstars = [p for p in (r["pornstars"] or []) if p]
-        categories = [c for c in (r["categories"] or []) if c]
-        if studios:
-            parts.append("Studios: " + ", ".join(studios))
-        if pornstars:
-            parts.append("Performers: " + ", ".join(pornstars))
-        if categories:
-            parts.append("Categories: " + ", ".join(categories))
-        desc = str(r["description"] or "").strip()
-        if desc:
-            parts.append(desc[:1000])
-        sdata = r["scene_data"]
-        if isinstance(sdata, dict):
-            synopsis = str(sdata.get("description") or "").strip()
-            if synopsis and synopsis != desc:
-                parts.append(synopsis[:800])
-            tags = [t.get("name") for t in (sdata.get("tags") or []) if isinstance(t, dict) and t.get("name")]
-            if tags:
-                parts.append("Tags: " + ", ".join(str(t) for t in tags[:25]))
-
         items.append({
             "video_id": vid,
-            "sites": ["fxv", "oneporn", "sexyprn"],
-            "text": "\n".join(p for p in parts if p),
+            "sites": list(ALL_SITES),
+            "text": build_video_doc(
+                title=r["title"],
+                description=r["description"],
+                studios=r["studios"] or [],
+                pornstars=r["pornstars"] or [],
+                categories=r["categories"] or [],
+                scene_data=r["scene_data"],
+            ),
         })
 
     return {"items": items, "next_cursor": next_cursor, "has_more": len(rows) == limit}

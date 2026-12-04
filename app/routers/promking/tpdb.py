@@ -49,6 +49,7 @@ def _as_scene(item: dict) -> dict:
         "id": f"{item.get('source')}:{item.get('id')}",
         "title": item.get("title"),
         "date": item.get("date"),
+        "duration": item.get("duration"),
         "details": item.get("details") or item.get("description"),
         "url": item.get("url"),
         "image": item.get("image"),
@@ -208,149 +209,116 @@ def generate_candidate_scene_queries(
     return candidates
 
 
-async def fetch_tpdb_tags(
-    title: str,
-    performer_hints: list[str] | None = None,
-    studio_hint: str | None = None,
-) -> dict | None:
-    """Query TPDB API using smart candidate queries to extract scene tags.
-
-    Returns a dictionary of:
-    {
-      "categories": list[str],
-      "performers": list[str],
-      "studios": list[str],
-      "_scene": dict,
-    }
-    or None if no match is found.
-    """
-    if not title:
-        return None
-
-    cleaned_title = clean_title_for_search(title)
-    search_query = cleaned_title if cleaned_title else title
-
-    # 1. Check local DB first
-    try:
-        pool = await get_pool()
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT tpdb_id, data FROM vault_raggae_scenes WHERE title = $1 OR title = $2 LIMIT 1",
-                title, search_query
-            )
-            if row:
-                if row["tpdb_id"].startswith("notfound:"):
-                    return None
-                scene = json.loads(row["data"])
-                categories = [tag["name"] for tag in scene.get("tags", [])]
-                performers = [perf["name"] for perf in scene.get("performers", [])]
-                studios = []
-                site = scene.get("site")
-                if site:
-                    studios.append(site["name"])
-                    network = site.get("network")
-                    if network and network.get("name") and network["name"] != site["name"]:
-                        studios.append(network["name"])
-                return {
-                    "categories": categories,
-                    "performers": performers,
-                    "studios": studios,
-                    "_scene": scene,
-                }
-    except Exception as e:
-        logger.warning(f"Failed to check local TPDB cache for '{title}': {e}")
-
-    candidates = generate_candidate_scene_queries(title, studio_hint, performer_hints)
-    url = "scenes"
-
-    best_match = None
-    best_score = -1
-
-    try:
-        async with httpx.AsyncClient() as client:
-            for q in candidates:
-                data = await _catalog_request(client, url, {"q": q, "limit": 10})
-                items = (data or {}).get("data", [])
-                if not items:
-                    continue
-
-                for item in items:
-                    score = 0
-                    site_name = (item.get("site") or {}).get("name", "").lower()
-                    perf_names = [p["name"].lower() for p in item.get("performers", [])]
-                    item_title = (item.get("title") or "").lower()
-
-                    if studio_hint and studio_hint.lower() in site_name:
-                        score += 20
-                    for s in KNOWN_STUDIOS:
-                        if s in site_name and s in title.lower():
-                            score += 10
-
-                    if performer_hints:
-                        for ph in performer_hints:
-                            if any(ph.lower() in pn for pn in perf_names):
-                                score += 25
-                    else:
-                        for pn in perf_names:
-                            if pn in title.lower():
-                                score += 15
-
-                    if item_title == q.lower():
-                        score += 10
-                    elif item_title in q.lower() or q.lower() in item_title:
-                        score += 5
-
-                    if score > best_score:
-                        best_score = score
-                        best_match = item
-
-                # If we found a highly confident match, stop querying further candidates
-                if best_score >= 30:
-                    break
-    except Exception as e:
-        logger.warning(f"TPDB candidate query failed for '{title}': {e}")
-
-    # If hints were provided, require a positive confidence score to avoid bogus mismatches
-    if (studio_hint or performer_hints) and best_score < 15:
-        return None
-
-    if not best_match:
-        return None
-
-    scene = best_match
-    categories = [tag["name"] for tag in scene.get("tags", [])]
-    performers = [perf["name"] for perf in scene.get("performers", [])]
-
+def scene_terms(scene: dict) -> dict:
+    """Categories, performers and studios (site, then its network) of a catalog scene."""
     studios = []
     site = scene.get("site")
-    if site:
+    if site and site.get("name"):
         studios.append(site["name"])
         network = site.get("network")
         if network and network.get("name") and network["name"] != site["name"]:
             studios.append(network["name"])
-
-    # Persist the matched scene object to vault_raggae_scenes
-    try:
-        pool = await get_pool()
-        tpdb_id = str(scene.get("id") or "")
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO vault_raggae_scenes (title, tpdb_id, data)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (tpdb_id) DO UPDATE SET data = EXCLUDED.data, title = EXCLUDED.title
-                """,
-                title, tpdb_id, json.dumps(scene)
-            )
-    except Exception as e:
-        logger.warning(f"Failed to persist TPDB scene for '{title}': {e}")
-
     return {
-        "categories": categories,
-        "performers": performers,
+        "categories": [t["name"] for t in scene.get("tags") or [] if t.get("name")],
+        "performers": [p["name"] for p in scene.get("performers") or [] if p.get("name")],
         "studios": studios,
-        "_scene": scene,
     }
+
+
+def score_scene(item: dict, title: str, query: str, performer_hints: list[str], studio_hint: str | None,
+                duration_hint: int | None) -> tuple[int, int]:
+    """(title score, evidence score) of one catalog scene for a video.
+
+    Title: 10 when the normalised titles are equal, 5 when one contains the other (8+ characters), else 0.
+    Evidence: +25 per hinted performer credited on the scene (at most two), +20 when the studio matches, +10 when the
+    durations agree within 5 % (at least 60 s). Without performer hints, +15 per scene performer named in the title."""
+    t_item = _norm(item.get("title"))
+    t_score = 0
+    for t in {_norm(title), _norm(query)}:
+        if t and t_item == t:
+            t_score = 10
+        elif t_score < 5 and t and t_item and min(len(t), len(t_item)) >= 8 and (t in t_item or t_item in t):
+            t_score = 5
+
+    evidence = 0
+    perf_names = [_norm(p.get("name")) for p in item.get("performers") or []]
+    if performer_hints:
+        hits = sum(1 for h in {_norm(h) for h in performer_hints if h} if h and h in perf_names)
+        evidence += 25 * min(hits, 2)
+    else:
+        lowered = _norm(title)
+        evidence += 15 * min(sum(1 for p in perf_names if len(p) >= 5 and p in lowered), 2)
+    site = _norm((item.get("site") or {}).get("name"))
+    hint = _norm(studio_hint)
+    if site and hint and (site == hint or (min(len(site), len(hint)) >= 5 and (site in hint or hint in site))):
+        evidence += 20
+    dur = item.get("duration")
+    if duration_hint and dur and abs(int(duration_hint) - int(dur)) <= max(60, 0.05 * int(dur)):
+        evidence += 10
+    return t_score, evidence
+
+
+#: Accept a scene only with a related title and independent evidence (a performer, the studio, or the duration);
+#: a title alone ("Amateur", "Pretty") matches too many scenes.
+MIN_EVIDENCE = 20
+
+
+async def fetch_tpdb_tags(
+    title: str,
+    performer_hints: list[str] | None = None,
+    studio_hint: str | None = None,
+    duration_hint: int | None = None,
+) -> dict | None:
+    """Match an imported video to one scene of the local catalog (vault-raggae, StashDB + TPDB).
+
+    Every candidate query (clean title, last " - " segment, title without studio / performer names) is searched; each
+    result is scored (``score_scene``) and the best one is kept when its title is related, its evidence reaches
+    ``MIN_EVIDENCE``, and no other scene ties it. Returns ``{"categories", "performers", "studios", "_scene"}`` or
+    None. Nothing is cached here: the fetcher stores the matched scene with its video id, and a title that matched
+    nothing is simply asked again next time (the catalog is ours, so a retry costs nothing outside)."""
+    if not title:
+        return None
+    hints = [h for h in (performer_hints or []) if h]
+    candidates = generate_candidate_scene_queries(title, studio_hint, hints)
+    if not candidates:
+        return None
+
+    scored: dict[str, tuple[int, int, dict]] = {}
+    try:
+        async with httpx.AsyncClient() as client:
+            for q in candidates:
+                data = await _catalog_request(client, "scenes", {"q": q, "limit": 10})
+                for item in (data or {}).get("data", []):
+                    sid = str(item.get("id") or "")
+                    if not sid:
+                        continue
+                    t_score, evidence = score_scene(item, title, q, hints, studio_hint, duration_hint)
+                    if sid not in scored or (t_score + evidence) > sum(scored[sid][:2]):
+                        scored[sid] = (t_score, evidence, item)
+                best = max((s[0] + s[1] for s in scored.values() if s[0] and s[1] >= MIN_EVIDENCE), default=0)
+                if best >= 45:     # title + performer + studio: no need to ask the next query
+                    break
+            accepted = [s for s in scored.values() if s[0] and s[1] >= MIN_EVIDENCE]
+            if not accepted:
+                return None
+            top = max(s[0] + s[1] for s in accepted)
+            winners = [s for s in accepted if s[0] + s[1] == top]
+            if len(winners) > 1:
+                # the same scene in both outside catalogs (StashDB + TPDB) is not a tie: keep the StashDB record
+                same = {(_norm(w[2].get("title")), _norm((w[2].get("site") or {}).get("name")),
+                         str(w[2].get("date") or "")[:10]) for w in winners}
+                if len(same) == 1:
+                    winners = sorted(winners, key=lambda w: 0 if w[2].get("source") == "stashdb" else 1)[:1]
+            if len(winners) > 1:
+                logger.info("catalog match ambiguous for %r: %d scenes score %d", title, len(winners), top)
+                return None
+            scene = await _enrich_scene_details(client, winners[0][2])
+    except Exception as e:
+        logger.warning(f"catalog scene match failed for '{title}': {e}")
+        return None
+
+    return {**scene_terms(scene), "_scene": scene}
+
 
 async def verify_performer(name: str) -> dict | None:
     """Verify an unknown performer name against TPDB.
@@ -388,117 +356,141 @@ async def verify_performer(name: str) -> dict | None:
         return None
 
 
-async def fetch_tpdb_tags(title: str, performer_hints: list[str] | None = None) -> dict | None:
-    """Query TPDB API using clean title search to extract scene tags.
+# --- Catalog link backfill ---------------------------------------------------------------------------------------
+# Videos imported while the fetcher only matched when a term bucket was empty (until Fri 04 Dec 2026) have no scene.
+# The backfill exports them (``GET /tpdb/unlinked``), matches them on the workstation against the local catalog with
+# the same rules as ``score_scene``, and posts the links back (``POST /tpdb/link-scenes``), one short write per row.
 
-    Returns a dictionary of:
-    {
-      "categories": list[str],
-      "performers": list[str],
-      "studios": list[str],
-      "_scene": dict,
-    }
-    or None if no match is found.
-    """
-    if not title:
-        return None
+class SceneLink(BaseModel):
+    video_id: int
+    scene: dict
 
-    cleaned_title = clean_title_for_search(title)
-    search_query = cleaned_title if cleaned_title else title
 
-    import hashlib
-    title_hash = hashlib.md5(title.encode('utf-8')).hexdigest()
-    not_found_id = f"notfound:{title_hash}"
+class SceneLinkRequest(BaseModel):
+    links: list[SceneLink]
+    dry_run: bool = False
 
-    # 1. Check local DB first
-    try:
-        pool = await get_pool()
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT tpdb_id, data FROM vault_raggae_scenes WHERE title = $1 OR title = $2 LIMIT 1",
-                title, search_query
-            )
-            if row:
-                if row["tpdb_id"].startswith("notfound:"):
-                    return None
-                scene = json.loads(row["data"])
-                categories = [tag["name"] for tag in scene.get("tags", [])]
-                performers = [perf["name"] for perf in scene.get("performers", [])]
-                studios = []
-                site = scene.get("site")
-                if site:
-                    studios.append(site["name"])
-                    network = site.get("network")
-                    if network and network.get("name") and network["name"] != site["name"]:
-                        studios.append(network["name"])
-                return {
-                    "categories": categories,
-                    "performers": performers,
-                    "studios": studios,
-                    "_scene": scene,
-                }
-    except Exception as e:
-        logger.warning(f"Failed to check local TPDB cache for '{title}': {e}")
 
-    url = "scenes"
+class SceneLinkResponse(BaseModel):
+    linked: int
+    already: int
+    filled_description: int
+    duplicates: list[dict]
+    missing_videos: list[int]
 
-    data = None
-    # Primary strategy: query with cleaned title
-    try:
-        async with httpx.AsyncClient() as client:
-            data = await _catalog_request(client, url, {"q": search_query})
-            # Secondary fallback: if empty and we have performer hints, search performer names
-            if (not data or not data.get("data")) and performer_hints:
-                perf_q = " ".join(performer_hints[:2])
-                if perf_q and perf_q != search_query:
-                    data = await _catalog_request(client, url, {"q": perf_q})
-    except Exception as e:
-        logger.warning(f"TPDB query failed for '{title}': {e}")
-        return None
 
-    if not data or not data.get("data"):
-        return None
+LINK_SCENE_SQL = """
+INSERT INTO vault_raggae_scenes (tpdb_id, title, video_id, data)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (tpdb_id) DO UPDATE
+  SET data = EXCLUDED.data,
+      title = EXCLUDED.title,
+      video_id = CASE
+          WHEN vault_raggae_scenes.video_id IS NULL
+            OR NOT EXISTS (SELECT 1 FROM videos o WHERE o.id = vault_raggae_scenes.video_id AND o.disabled_at IS NULL)
+          THEN EXCLUDED.video_id
+          ELSE vault_raggae_scenes.video_id END
+RETURNING video_id
+"""
 
-    scene = data["data"][0]
-    try:
-        async with httpx.AsyncClient() as client:
-            scene = await _enrich_scene_details(client, scene)
-    except Exception:
-        pass
 
-    categories = [tag["name"] for tag in scene.get("tags", [])]
-    performers = [perf["name"] for perf in scene.get("performers", [])]
-
-    studios = []
-    site = scene.get("site")
-    if site:
-        studios.append(site["name"])
-        network = site.get("network")
-        if network and network.get("name") and network["name"] != site["name"]:
-            studios.append(network["name"])
-
-    # Persist the raw scene object to vault_raggae_scenes
-    try:
-        pool = await get_pool()
-        tpdb_id = str(scene.get("id") or "")
-        async with pool.acquire() as conn:
-            await conn.execute(
+@router.get("/unlinked")
+async def list_unlinked_videos(cursor_id: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=2000)) -> dict:
+    """Active videos with no catalog scene, id order, with the hints the matcher needs. Read-only."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction(readonly=True):
+            await conn.execute("SET LOCAL statement_timeout = '20s'")
+            await conn.execute("SET LOCAL lock_timeout = '2s'")
+            rows = await conn.fetch(
                 """
-                INSERT INTO vault_raggae_scenes (title, tpdb_id, data)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (tpdb_id) DO UPDATE SET data = EXCLUDED.data, title = EXCLUDED.title
+                SELECT v.id, v.title, v.duration_seconds, v.uploaded_at::date AS uploaded,
+                       COALESCE((SELECT array_agg(s.name) FROM video_studios vs JOIN studios s ON s.id = vs.studio_id
+                                  WHERE vs.video_id = v.id), '{}') AS studios,
+                       COALESCE((SELECT array_agg(p.name) FROM video_pornstars vp JOIN pornstars p ON p.id = vp.pornstar_id
+                                  WHERE vp.video_id = v.id), '{}') AS stars
+                  FROM videos v
+                 WHERE v.id > $1 AND v.disabled_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM vault_raggae_scenes s WHERE s.video_id = v.id)
+                 ORDER BY v.id
+                 LIMIT $2
                 """,
-                title, tpdb_id, json.dumps(scene)
+                cursor_id, limit,
             )
-    except Exception as e:
-        logger.warning(f"Failed to persist TPDB scene for '{title}': {e}")
+    items = [{"id": r["id"], "title": r["title"], "dur": r["duration_seconds"],
+              "up": r["uploaded"].isoformat() if r["uploaded"] else None,
+              "studios": list(r["studios"]), "stars": list(r["stars"])} for r in rows]
+    return {"items": items, "next_cursor": items[-1]["id"] if len(items) == limit else None}
 
-    return {
-        "categories": categories,
-        "performers": performers,
-        "studios": studios,
-        "_scene": scene,
-    }
+
+@router.post("/link-scenes", response_model=SceneLinkResponse)
+async def link_scenes(payload: SceneLinkRequest) -> SceneLinkResponse:
+    """Store matched catalog scenes for existing videos (same rule as the fetcher: a scene stays with the active
+    video that has it; a second active video is reported as a duplicate, not linked). A video with no description
+    takes the scene's synopsis. Each row is its own short transaction."""
+    if len(payload.links) > 500:
+        raise HTTPException(status_code=400, detail="at most 500 links per call")
+    linked = already = filled = 0
+    duplicates: list[dict] = []
+    missing: list[int] = []
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        for link in payload.links:
+            scene = link.scene or {}
+            sid = str(scene.get("id") or "")
+            if ":" not in sid:
+                continue
+            exists = await conn.fetchval("SELECT 1 FROM videos WHERE id = $1 AND disabled_at IS NULL", link.video_id)
+            if not exists:
+                missing.append(link.video_id)
+                continue
+            current = await conn.fetchval("SELECT video_id FROM vault_raggae_scenes WHERE tpdb_id = $1", sid)
+            if payload.dry_run:
+                if current is not None and int(current) != link.video_id:
+                    other_active = await conn.fetchval(
+                        "SELECT 1 FROM videos WHERE id = $1 AND disabled_at IS NULL", int(current))
+                    if other_active:
+                        duplicates.append({"video_id": link.video_id, "scene_id": sid, "linked_to": int(current)})
+                        continue
+                linked += 1
+                continue
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '2s'")
+                to = await conn.fetchval(LINK_SCENE_SQL, sid, scene.get("title") or "", link.video_id,
+                                         json.dumps(scene))
+                if to is not None and int(to) != link.video_id:
+                    duplicates.append({"video_id": link.video_id, "scene_id": sid, "linked_to": int(to)})
+                    continue
+                if current is not None and int(current) == link.video_id:
+                    already += 1
+                else:
+                    linked += 1
+                details = (scene.get("details") or "").strip()
+                if details:
+                    res = await conn.execute(
+                        "UPDATE videos SET description = $2, updated_at = now() "
+                        "WHERE id = $1 AND coalesce(btrim(description), '') = ''",
+                        link.video_id, details,
+                    )
+                    if res.endswith(" 1"):
+                        filled += 1
+    return SceneLinkResponse(linked=linked, already=already, filled_description=filled,
+                             duplicates=duplicates, missing_videos=missing)
+
+
+@router.post("/clear-notfound")
+async def clear_notfound_rows(dry_run: bool = Query(True)) -> dict:
+    """Remove the legacy ``notfound:`` cache rows (titles that once matched nothing; the matcher no longer caches
+    misses, so these only hide videos from retries). Dry run by default."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        n = await conn.fetchval("SELECT count(*) FROM vault_raggae_scenes WHERE tpdb_id LIKE 'notfound:%'")
+        if dry_run or not n:
+            return {"notfound_rows": int(n), "deleted": 0}
+        async with conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '2s'")
+            res = await conn.execute("DELETE FROM vault_raggae_scenes WHERE tpdb_id LIKE 'notfound:%'")
+    return {"notfound_rows": int(n), "deleted": int(res.split()[-1])}
 
 
 class TpdbResolveResponse(BaseModel):

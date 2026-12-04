@@ -546,13 +546,15 @@ async def _validate_video_terms(
         studios=raw_studios,
     )
 
-    needs_tpdb = (
-        not classified_cats
-        or not classified_porn
-        or not classified_studios
+    # Every imported video is matched to the scene catalog (operator, Fri 04 Dec 2026: "the fetcher is supposed to do
+    # the matching on every imported video"); the scene's terms only fill the buckets the source left empty.
+    missing = {"cats": not classified_cats, "porn": not classified_porn, "studios": not classified_studios}
+    tpdb_data = await fetch_tpdb_tags(
+        v.get("title"),
+        performer_hints=classified_porn,
+        studio_hint=classified_studios[0] if classified_studios else None,
+        duration_hint=v.get("durationSeconds"),
     )
-
-    tpdb_data = await fetch_tpdb_tags(v.get("title"), performer_hints=classified_porn) if needs_tpdb else None
     if tpdb_data:
         scene = tpdb_data.get("_scene")
         v["_scene"] = scene
@@ -573,15 +575,12 @@ async def _validate_video_terms(
             pornstars=tpdb_porn,
             studios=tpdb_stud,
         )
-        for c in c_cats:
-            if c not in classified_cats:
-                classified_cats.append(c)
-        for p in c_porn:
-            if p not in classified_porn:
-                classified_porn.append(p)
-        for s in c_stud:
-            if s not in classified_studios:
-                classified_studios.append(s)
+        if missing["cats"]:
+            classified_cats.extend(c for c in c_cats if c not in classified_cats)
+        if missing["porn"]:
+            classified_porn.extend(p for p in c_porn if p not in classified_porn)
+        if missing["studios"]:
+            classified_studios.extend(s for s in c_stud if s not in classified_studios)
 
     v["categories"] = _unique_names(classified_cats)
     v["pornstars"] = _unique_names(classified_porn)
@@ -1059,6 +1058,7 @@ async def _persist_videos(site: str, videos: list[dict]) -> tuple[int, int]:
     added = 0
     disabled_skipped = 0
     skipped_bad = 0
+    duplicate_scenes = 0
     async with pool.acquire() as conn:
         validation_inputs: list[tuple[dict[str, dict], dict[str, dict], dict[str, dict]]] = []
         for v in videos:
@@ -1215,20 +1215,36 @@ async def _persist_videos(site: str, videos: list[dict]) -> tuple[int, int]:
                     import json as _json
                     tpdb_id = str(scene.get("id") or "")
                     if tpdb_id:
-                        await conn.execute(
+                        # A scene belongs to one video. When it is already linked to another active video, this
+                        # import is a duplicate that got past the slug check: the link stays where it is and the
+                        # pair is logged for merging (POST /videos/batch/merge). A link to a disabled (merged-away)
+                        # or deleted video moves to this one.
+                        linked_to = await conn.fetchval(
                             """
                             INSERT INTO vault_raggae_scenes (tpdb_id, title, video_id, data)
                             VALUES ($1, $2, $3, $4)
                             ON CONFLICT (tpdb_id) DO UPDATE
                               SET data = EXCLUDED.data,
                                   title = EXCLUDED.title,
-                                  video_id = COALESCE(vault_raggae_scenes.video_id, EXCLUDED.video_id)
+                                  video_id = CASE
+                                      WHEN vault_raggae_scenes.video_id IS NULL
+                                        OR NOT EXISTS (SELECT 1 FROM videos o WHERE o.id = vault_raggae_scenes.video_id
+                                                          AND o.disabled_at IS NULL)
+                                      THEN EXCLUDED.video_id
+                                      ELSE vault_raggae_scenes.video_id END
+                            RETURNING video_id
                             """,
                             tpdb_id,
                             v.get("title", ""),
                             video_id,
                             _json.dumps(scene),
                         )
+                        if linked_to is not None and int(linked_to) != video_id:
+                            duplicate_scenes += 1
+                            import logging as _log
+                            _log.getLogger(__name__).warning(
+                                "duplicate import: video %d matches scene %s already linked to video %d",
+                                video_id, tpdb_id, int(linked_to))
                 except Exception as e:
                     import logging as _log
                     _log.getLogger(__name__).warning("Failed to persist TPDB scene for video %d: %s", video_id, e)
@@ -1241,12 +1257,12 @@ async def _persist_videos(site: str, videos: list[dict]) -> tuple[int, int]:
                 except Exception as media_err:
                     import logging as _log
                     _log.getLogger(__name__).warning("Failed to schedule OnlyFans media processing for %d: %s", video_id, media_err)
-    if skipped_bad:
-        # Surface to logs so the operator can audit dropped rows.
+    if skipped_bad or duplicate_scenes:
+        # Surface to logs so the operator can audit dropped rows and duplicate imports.
         import logging
         logging.getLogger(__name__).info(
-            "promking: persisted %d videos, skipped %d (validation/dup/error)",
-            added, skipped_bad,
+            "promking: persisted %d videos, skipped %d (validation/dup/error), %d duplicate scene imports",
+            added, skipped_bad, duplicate_scenes,
         )
     return added, disabled_skipped
 
