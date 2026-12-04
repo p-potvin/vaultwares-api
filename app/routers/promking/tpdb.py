@@ -233,15 +233,18 @@ def score_scene(item: dict, title: str, query: str, performer_hints: list[str], 
     Evidence: +25 per hinted performer credited on the scene (at most two), +20 when the studio matches, +10 when the
     durations agree within 5 % (at least 60 s). Without performer hints, +15 per scene performer named in the title."""
     t_item = _norm(item.get("title"))
+    perf_names = [_norm(p.get("name")) for p in item.get("performers") or []]
+    people = set(perf_names) | {_norm(h) for h in performer_hints or [] if h}
     t_score = 0
     for t in {_norm(title), _norm(query)}:
         if t and t_item == t:
             t_score = 10
         elif t_score < 5 and t and t_item and min(len(t), len(t_item)) >= 8 and (t in t_item or t_item in t):
-            t_score = 5
+            # a title that is only a performer's name ("Sandra Soul") is contained in many titles: no credit
+            if min((t, t_item), key=len) not in people:
+                t_score = 5
 
     evidence = 0
-    perf_names = [_norm(p.get("name")) for p in item.get("performers") or []]
     if performer_hints:
         hits = sum(1 for h in {_norm(h) for h in performer_hints if h} if h and h in perf_names)
         evidence += 25 * min(hits, 2)

@@ -62,3 +62,9 @@ def test_tie_is_refused(monkeypatch):
     items = [_scene("stashdb:1", "Late Night Fuck", "Nathan Bronson", performers=["Skylar Vox"]),
              _scene("tpdb:9", "Late Night Fuck", "Lani Lust", performers=["Skylar Vox"])]
     assert _run(monkeypatch, items, title="Late Night Fuck", performer_hints=["Skylar Vox"]) is None
+
+
+def test_performer_name_title_gets_no_containment_credit():
+    s = _scene("stashdb:3", "Sandra Soul", "Woodman Casting X", ["Sandra Soul"])
+    title = "Pee Between Girls, Sandra Soul & Yulia Red, 4"
+    assert tpdb.score_scene(s, title, title, ["Sandra Soul", "Julia Red"], None, None)[0] == 0
