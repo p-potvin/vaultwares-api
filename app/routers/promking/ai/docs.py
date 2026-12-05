@@ -58,6 +58,22 @@ def scene_tags(sdata: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+#: Descriptions that say nothing about the video: scraped adverts, cookie banners, attribution lines.
+_BOILERPLATE = re.compile(
+    r"onlyfans leaks are available|we uses? cookies|use cookies to|cookies policy|scene metadata provided by"
+    r"|^\s*learn more\W*$",
+    re.I,
+)
+MAX_TAGS = 30
+MAX_DESCRIPTION = 700
+
+
+def clean_description(text: Any) -> str:
+    """The description, or "" when it is boilerplate."""
+    desc = re.sub(r"\s+", " ", str(text or "")).strip()
+    return "" if not desc or _BOILERPLATE.search(desc) else desc
+
+
 def build_video_doc(
     *,
     title: str,
@@ -67,28 +83,38 @@ def build_video_doc(
     categories: Iterable[str],
     scene_data: Any,
 ) -> str:
+    """Search text V2 (after vault-raggae 0.50.0 for films): the densest signal first.
+
+    Title, then ``Tags:`` (site categories, then catalogue scene tags, de-duplicated, up to ``MAX_TAGS``), the
+    performers and the studio, then one description: the longer of the site's and the catalogue synopsis (never
+    both, they are often the same text), boilerplate dropped, cut at ``MAX_DESCRIPTION`` characters on a word."""
+    sdata = parse_scene_data(scene_data) or {}
+    tags: dict[str, str] = {}
+    for t in [*categories, *scene_tags(sdata)]:
+        name = str(t or "").strip()
+        if name and name.lower() not in tags:
+            tags[name.lower()] = name
+    pornstars = list(dict.fromkeys(p for p in pornstars if p))
+    studios = list(dict.fromkeys(s for s in studios if s))
+
+    desc = max((clean_description(description), clean_description(scene_synopsis(sdata))), key=len)
+    if len(desc) > MAX_DESCRIPTION:
+        desc = desc[:MAX_DESCRIPTION].rsplit(" ", 1)[0] + "…"
+
     parts = [str(title or "").strip()]
-    studios = [s for s in studios if s]
-    pornstars = [p for p in pornstars if p]
-    categories = [c for c in categories if c]
-    if studios:
-        parts.append("Studios: " + ", ".join(studios))
+    if tags:
+        parts.append("Tags: " + ", ".join(list(tags.values())[:MAX_TAGS]))
     if pornstars:
         parts.append("Performers: " + ", ".join(pornstars))
-    if categories:
-        parts.append("Categories: " + ", ".join(categories))
-    desc = str(description or "").strip()
-    if desc:
-        parts.append(desc[:1000])
-    sdata = parse_scene_data(scene_data)
-    if sdata:
-        synopsis = scene_synopsis(sdata)
-        if synopsis and synopsis != desc:
-            parts.append(synopsis[:800])
-        tags = scene_tags(sdata)
-        if tags:
-            parts.append("Tags: " + ", ".join(tags[:25]))
+    if studios:
+        parts.append("Studio: " + ", ".join(studios))
+    parts.append(desc)
     return "\n".join(p for p in parts if p)
+
+
+def is_described(doc: str) -> bool:
+    """A document with more than its title (tags, performers, studio or a description) is worth indexing."""
+    return "\n" in doc
 
 
 def parse_performer_description(desc: Optional[str]) -> dict[str, Any]:

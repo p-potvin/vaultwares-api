@@ -13,7 +13,7 @@ from ..search import suggest as suggest_searches
 from ..settings_routes import resolve_pornstar_gender
 from ..videos import build_video_filters
 from . import raggae_client
-from .docs import ALL_SITES, build_video_doc
+from .docs import ALL_SITES, build_video_doc, is_described
 from .hydrate import hydrate_videos_by_ids
 from .tailnet import require_tailnet
 
@@ -347,21 +347,23 @@ async def ai_export_docs(
         )
 
     items = []
+    skipped_undescribed = 0
     next_cursor = cursor_id
     for r in rows:
         vid = int(r["id"])
         next_cursor = max(next_cursor, vid)
-        items.append({
-            "video_id": vid,
-            "sites": list(ALL_SITES),
-            "text": build_video_doc(
-                title=r["title"],
-                description=r["description"],
-                studios=r["studios"] or [],
-                pornstars=r["pornstars"] or [],
-                categories=r["categories"] or [],
-                scene_data=r["scene_data"],
-            ),
-        })
+        text = build_video_doc(
+            title=r["title"],
+            description=r["description"],
+            studios=r["studios"] or [],
+            pornstars=r["pornstars"] or [],
+            categories=r["categories"] or [],
+            scene_data=r["scene_data"],
+        )
+        if not is_described(text):
+            skipped_undescribed += 1   # a bare title: left to keyword search (V2 index rule)
+            continue
+        items.append({"video_id": vid, "sites": list(ALL_SITES), "text": text})
 
-    return {"items": items, "next_cursor": next_cursor, "has_more": len(rows) == limit}
+    return {"items": items, "next_cursor": next_cursor, "has_more": len(rows) == limit,
+            "skipped_undescribed": skipped_undescribed}

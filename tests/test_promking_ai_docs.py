@@ -5,6 +5,7 @@ import json
 from app.routers.promking.ai.docs import (
     build_pornstar_doc,
     build_video_doc,
+    is_described,
     parse_performer_description,
     parse_scene_data,
     pick_refs,
@@ -21,16 +22,26 @@ def test_parse_scene_data_handles_objects_and_double_encoded_strings():
     assert parse_scene_data(None) is None
 
 
-def test_video_doc_includes_catalogue_details_and_raw_tpdb_description():
-    catalogue = {"details": "She meets him at the beach.", "tags": [{"name": "Outdoor"}, {"name": "Outdoor"}]}
-    doc = build_video_doc(title="Beach Day", description="", studios=["S"], pornstars=["P"],
-                          categories=["C"], scene_data=catalogue)
+def test_video_doc_v2_tags_first_one_description():
+    catalogue = {"details": "She meets him at the beach.", "tags": [{"name": "Outdoor"}, {"name": "outdoor"},
+                                                                      {"name": "Blonde"}]}
+    doc = build_video_doc(title="Beach Day", description="Short.", studios=["S"], pornstars=["P", "P"],
+                          categories=["Blonde"], scene_data=catalogue)
     assert doc.splitlines() == [
-        "Beach Day", "Studios: S", "Performers: P", "Categories: C", "She meets him at the beach.", "Tags: Outdoor",
+        "Beach Day", "Tags: Blonde, Outdoor", "Performers: P", "Studio: S", "She meets him at the beach.",
     ]
     raw_tpdb = json.dumps({"description": "Raw TPDB synopsis", "tags": [{"id": 1, "name": "Blonde"}]})
     doc2 = build_video_doc(title="T", description="", studios=[], pornstars=[], categories=[], scene_data=raw_tpdb)
-    assert "Raw TPDB synopsis" in doc2 and "Tags: Blonde" in doc2
+    assert doc2.splitlines() == ["T", "Tags: Blonde", "Raw TPDB synopsis"]
+
+
+def test_video_doc_drops_boilerplate_and_caps_length():
+    ad = "The best OnlyFans leaks are available for free at NotFans. Visit us to start watching"
+    assert build_video_doc(title="T", description=ad, studios=[], pornstars=[], categories=[], scene_data=None) == "T"
+    assert not is_described("T")
+    long_ = "word " * 300
+    doc = build_video_doc(title="T", description=long_, studios=[], pornstars=[], categories=[], scene_data=None)
+    assert len(doc.splitlines()[1]) <= 702 and doc.endswith("…") and is_described(doc)
 
 
 def test_performer_template_keeps_facts_and_drops_filler():
