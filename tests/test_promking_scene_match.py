@@ -64,6 +64,49 @@ def test_tie_is_refused(monkeypatch):
     assert _run(monkeypatch, items, title="Late Night Fuck", performer_hints=["Skylar Vox"]) is None
 
 
+def test_short_title_needs_a_performer():
+    s = _scene("stashdb:4", "1st Visit", "Gloryhole Swallow", duration=4400)
+    # same studio and duration, but "1st Visit" recurs within the studio
+    assert tpdb.score_scene(s, "Loveless - 1st visit", "1st visit", [], "GloryHoleSwallow", 4420)[0] == 0
+    assert tpdb.score_scene(s, "1st Visit", "1st Visit", [], "GloryHoleSwallow", 4420)[0] == 0
+
+
+def test_long_whole_title_matches_without_performer():
+    s = _scene("stashdb:5", "Oily Hand, Tit, Puss & Ass Job", "Evil Angel", duration=2000)
+    assert tpdb.score_scene(s, "Oily Hand, Tit, Puss & Ass Job", "Oily Hand, Tit, Puss & Ass Job", [],
+                            "EvilAngel", 2010) == (10, 30)
+
+
+def test_short_part_of_a_long_title_gets_no_credit():
+    s = _scene("stashdb:6", "Juliette", "Some Site", ["Juliette March"])
+    assert tpdb.score_scene(s, "Isis Love & Juliette March Lesbian Fun", "Isis Love & Juliette March Lesbian Fun",
+                            ["Juliette March"], None, None)[0] == 0
+    long_ = _scene("stashdb:7", "Lexi & Sophia Rose - Intertwined", "Some Site", ["Sophia Rose"])
+    assert tpdb.score_scene(long_, "Sophia Rose Intertwined", "Sophia Rose Intertwined", ["Sophia Rose"],
+                            None, None)[0] == 5
+
+
+def test_numbers_must_agree():
+    s = _scene("stashdb:8", "Rebel Rhyder - Gangbang 1 (Scene 957)", "Some Site", ["Rebel Rhyder"])
+    assert tpdb.score_scene(s, "Rebel Rhyder - Gangbang 2 (Scene 958)", "Rebel Rhyder - Gangbang 2 (Scene 958)",
+                            ["Rebel Rhyder"], None, None)[0] == 0
+    part = _scene("stashdb:9", "Marine experiments with anal PART 2", "Some Site", ["Marine"])
+    assert tpdb.score_scene(part, "Marine experiments with anal", "Marine experiments with anal", ["Marine"],
+                            None, None)[0] == 0
+
+
+def test_episode_code_passes_when_durations_agree():
+    s = _scene("stashdb:11", "You Owe Me An Orgasm - S7:E5", "Some Site", ["Ann Example"], duration=1028)
+    assert tpdb.score_scene(s, "You Owe Me An Orgasm", "You Owe Me An Orgasm", ["Ann Example"], None, 1029)[0] == 5
+    assert tpdb.score_scene(s, "You Owe Me An Orgasm", "You Owe Me An Orgasm", ["Ann Example"], None, None)[0] == 0
+
+
+def test_durations_twice_apart_refuse():
+    s = _scene("stashdb:10", "Blowjob", "Some Site", ["Ann Example"], duration=600)
+    assert tpdb.score_scene(s, "BlowJob", "BlowJob", ["Ann Example"], None, 2800)[0] == 0
+    assert tpdb.score_scene(s, "BlowJob", "BlowJob", ["Ann Example"], None, 900)[0] == 10
+
+
 def test_performer_name_title_gets_no_containment_credit():
     s = _scene("stashdb:3", "Sandra Soul", "Woodman Casting X", ["Sandra Soul"])
     title = "Pee Between Girls, Sandra Soul & Yulia Red, 4"

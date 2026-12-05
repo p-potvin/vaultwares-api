@@ -225,38 +225,64 @@ def scene_terms(scene: dict) -> dict:
     }
 
 
+#: Shortest normalised title accepted without a performer on both sides.
+MIN_BARE_TITLE = 15
+
+
+def _numbers(norm_title: str) -> list[int]:
+    return sorted(int(n) for n in re.findall(r"\d+", norm_title))
+
+
 def score_scene(item: dict, title: str, query: str, performer_hints: list[str], studio_hint: str | None,
                 duration_hint: int | None) -> tuple[int, int]:
     """(title score, evidence score) of one catalog scene for a video.
 
-    Title: 10 when the normalised titles are equal, 5 when one contains the other (8+ characters), else 0.
-    Evidence: +25 per hinted performer credited on the scene (at most two), +20 when the studio matches, +10 when the
-    durations agree within 5 % (at least 60 s). Without performer hints, +15 per scene performer named in the title."""
+    Title: 10 when the normalised titles are equal, 5 when one contains the other (8+ characters, the shorter at least
+    half the longer), else 0. Evidence: +25 per hinted performer credited on the scene (at most two), +20 when the
+    studio matches, +10 when the durations agree within 5 % (at least 60 s). Without performer hints, +15 per scene
+    performer named in the title.
+
+    With no performer evidence the title must be the video's whole title and at least ``MIN_BARE_TITLE`` characters:
+    a short or partial title ("1st Visit", "Part 1", "Lisa") recurs within one studio, so studio and duration alone
+    cannot tell its scenes apart. A contained title must carry the same numbers unless the durations agree, and durations more than twice apart
+    (when both are known) refuse the scene."""
     t_item = _norm(item.get("title"))
+    full = _norm(title)
     perf_names = [_norm(p.get("name")) for p in item.get("performers") or []]
     people = set(perf_names) | {_norm(h) for h in performer_hints or [] if h}
+    dur = item.get("duration")
+    dur_agrees = bool(duration_hint and dur and abs(int(duration_hint) - int(dur)) <= max(60, 0.05 * int(dur)))
+
+    perf_ev = 0
+    if performer_hints:
+        hits = sum(1 for h in {_norm(h) for h in performer_hints if h} if h and h in perf_names)
+        perf_ev = 25 * min(hits, 2)
+    else:
+        perf_ev = 15 * min(sum(1 for p in perf_names if len(p) >= 5 and p in full), 2)
+
     t_score = 0
-    for t in {_norm(title), _norm(query)}:
+    for t in {full, _norm(query)}:
         if t and t_item == t:
             t_score = 10
         elif t_score < 5 and t and t_item and min(len(t), len(t_item)) >= 8 and (t in t_item or t_item in t):
-            # a title that is only a performer's name ("Sandra Soul") is contained in many titles: no credit
-            if min((t, t_item), key=len) not in people:
+            short, long_ = sorted((t, t_item), key=len)
+            # a title that is only a performer's name ("Sandra Soul") is contained in many titles: no credit;
+            # nor when the numbers differ ("Round 3 ..." vs "...", "... Part 2") unless the durations agree (an
+            # episode code like "S7:E5" or a studio code on the same scene)
+            if short not in people and len(short) * 2 >= len(long_) and (
+                    dur_agrees or _numbers(t) == _numbers(t_item)):
                 t_score = 5
+    if not perf_ev and not (t_item == full and len(full) >= MIN_BARE_TITLE):
+        t_score = 0
+    if duration_hint and dur and not 0.5 <= int(duration_hint) / int(dur) <= 2:
+        t_score = 0    # a clip of a scene, a compilation or a whole movie is not that scene
 
-    evidence = 0
-    if performer_hints:
-        hits = sum(1 for h in {_norm(h) for h in performer_hints if h} if h and h in perf_names)
-        evidence += 25 * min(hits, 2)
-    else:
-        lowered = _norm(title)
-        evidence += 15 * min(sum(1 for p in perf_names if len(p) >= 5 and p in lowered), 2)
+    evidence = perf_ev
     site = _norm((item.get("site") or {}).get("name"))
     hint = _norm(studio_hint)
     if site and hint and (site == hint or (min(len(site), len(hint)) >= 5 and (site in hint or hint in site))):
         evidence += 20
-    dur = item.get("duration")
-    if duration_hint and dur and abs(int(duration_hint) - int(dur)) <= max(60, 0.05 * int(dur)):
+    if dur_agrees:
         evidence += 10
     return t_score, evidence
 
@@ -479,6 +505,49 @@ async def link_scenes(payload: SceneLinkRequest) -> SceneLinkResponse:
                         filled += 1
     return SceneLinkResponse(linked=linked, already=already, filled_description=filled,
                              duplicates=duplicates, missing_videos=missing)
+
+
+class SceneUnlink(BaseModel):
+    video_id: int
+    scene_id: str
+    details: str | None = None
+
+
+class SceneUnlinkRequest(BaseModel):
+    links: list[SceneUnlink]
+    dry_run: bool = True
+
+
+@router.post("/unlink-scenes")
+async def unlink_scenes(payload: SceneUnlinkRequest) -> dict:
+    """Undo backfill links: delete the scene row only while it still points at that video, and clear the description
+    only when it is still the scene synopsis the backfill copied in. Dry run by default; one short write per row."""
+    if len(payload.links) > 500:
+        raise HTTPException(status_code=400, detail="at most 500 links per call")
+    unlinked = cleared = absent = 0
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        for link in payload.links:
+            present = await conn.fetchval(
+                "SELECT 1 FROM vault_raggae_scenes WHERE tpdb_id = $1 AND video_id = $2", link.scene_id, link.video_id)
+            if not present:
+                absent += 1
+                continue
+            if payload.dry_run:
+                unlinked += 1
+                continue
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '2s'")
+                res = await conn.execute(
+                    "DELETE FROM vault_raggae_scenes WHERE tpdb_id = $1 AND video_id = $2", link.scene_id, link.video_id)
+                unlinked += int(res.split()[-1])
+                details = (link.details or "").strip()
+                if details:
+                    res = await conn.execute(
+                        "UPDATE videos SET description = '', updated_at = now() WHERE id = $1 AND btrim(description) = $2",
+                        link.video_id, details)
+                    cleared += int(res.split()[-1])
+    return {"unlinked": unlinked, "cleared_description": cleared, "absent": absent, "dry_run": payload.dry_run}
 
 
 @router.post("/clear-notfound")
