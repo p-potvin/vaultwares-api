@@ -436,6 +436,15 @@ class SearchLogRequest(BaseModel):
     results_count: int
 
 
+class SearchClickRequest(BaseModel):
+    """A click on a search result: the (query, video, rank) signal search tuning needs."""
+    site: Site
+    query: str = Field(min_length=1, max_length=200)
+    video_slug: str = Field(min_length=1, max_length=300)
+    rank: int = Field(ge=1, le=1000)
+    mode: Literal["keyword", "hybrid", "semantic"] = "keyword"
+
+
 class AdClickRequest(BaseModel):
     site: Site
     ad_id: str

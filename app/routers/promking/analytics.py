@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from .db import get_pool
 from .ai.tailnet import optional_viewer_id
 from ._models import (
     SearchLogRequest,
+    SearchClickRequest,
     AdClickRequest,
     VideoReactionRequest,
     VideoPlayRequest,
@@ -28,6 +31,58 @@ async def log_search(payload: SearchLogRequest):
             payload.results_count,
         )
     return {"ok": True}
+
+
+# Mirrors shared-tube/shared/drizzle/0017_search_clicks.sql; created lazily so this
+# deploy does not depend on a separate migration step against prod.
+_CLICKS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS search_clicks (
+    id bigserial PRIMARY KEY,
+    site site NOT NULL,
+    query text NOT NULL,
+    video_id integer NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+    rank smallint NOT NULL,
+    mode text NOT NULL DEFAULT 'keyword',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS search_clicks_created_at_idx ON search_clicks (created_at);
+CREATE INDEX IF NOT EXISTS search_clicks_video_idx ON search_clicks (video_id);
+"""
+_clicks_ready = False
+_clicks_lock = asyncio.Lock()
+
+
+async def _ensure_clicks_schema(conn) -> None:
+    global _clicks_ready
+    if _clicks_ready:
+        return
+    async with _clicks_lock:
+        if not _clicks_ready:
+            await conn.execute(_CLICKS_SCHEMA)
+            _clicks_ready = True
+
+
+@router.post("/search/click")
+async def log_search_click(payload: SearchClickRequest):
+    """No viewer identifiers are stored: only what was searched, what was opened and at which rank."""
+    query = " ".join(payload.query.split())
+    if not query:
+        return {"ok": False}
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await _ensure_clicks_schema(conn)
+        status = await conn.execute(
+            """
+            INSERT INTO search_clicks (site, query, video_id, rank, mode)
+            SELECT $1, $2, v.id, $4, $5 FROM videos v WHERE v.slug = $3
+            """,
+            payload.site,
+            query,
+            payload.video_slug,
+            payload.rank,
+            payload.mode,
+        )
+    return {"ok": status.endswith(" 1")}
 
 
 @router.post("/ads/click")
