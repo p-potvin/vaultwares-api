@@ -126,7 +126,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="VaultWares API",
     description="Central API for VaultWares auth, DB-backed telemetry, monitor reads, logging, workflows, and media services.",
-    version="0.2.21",
+    version="0.2.22",
     lifespan=lifespan,
     docs_url=None,  # served below via a self-hosted Swagger UI (default /docs pulls assets from a CDN, which our CSP blocks)
 )
@@ -154,6 +154,20 @@ CORS_ALLOW_ORIGIN_REGEX = (
 )
 _cors_origin_pattern = re.compile(CORS_ALLOW_ORIGIN_REGEX)
 
+# CORSMiddleware also permits browser-extension origins (Firefox/Chrome) so
+# preflight OPTIONS requests from tailnet-connected extensions succeed instead
+# of returning 400 Disallowed CORS origin. `origin_allowed()` above intentionally
+# excludes them so untrusted public IPs cannot rely on Origin alone; endpoints
+# still enforce trusted tailnet IP + x-api-key via `require_auth`.
+_CORS_MIDDLEWARE_ORIGIN_REGEX = (
+    r"^(?:"
+    r"https://(?:[A-Za-z0-9-]+\.)*vaultwares\.ca"
+    r"|https?://100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}(?::[0-9]+)?"
+    r"|moz-extension://[A-Za-z0-9-]+"
+    r"|chrome-extension://[A-Za-z0-9-]+"
+    r")$"
+)
+
 
 def origin_allowed(origin: str) -> bool:
     """Single source of truth for origin trust (CORS and gateway checks)."""
@@ -167,7 +181,7 @@ def origin_allowed(origin: str) -> bool:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_allow_origins,
-    allow_origin_regex=CORS_ALLOW_ORIGIN_REGEX,
+    allow_origin_regex=_CORS_MIDDLEWARE_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -208,7 +222,7 @@ _SWAGGER_UI_HTML = """<!DOCTYPE html>
 
 @app.get("/", include_in_schema=False)
 async def root_ping():
-    return {"status": "ok", "service": "vaultwares-api", "version": "0.2.21"}
+    return {"status": "ok", "service": "vaultwares-api", "version": "0.2.22"}
 
 
 @app.get("/healthz", include_in_schema=False)
