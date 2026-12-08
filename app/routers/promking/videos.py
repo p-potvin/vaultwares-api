@@ -115,6 +115,9 @@ def build_metadata_update_clause(updates: dict[str, object], first_param: int) -
         assignments.append(f"{column} = ${first_param + len(values) - 1}")
     if not assignments:
         raise ValueError("No metadata updates supplied")
+    # Clear stale quality renditions when embed_url is manually updated without explicit qualities.
+    if "embed_url" in updates and "qualities" not in updates:
+        assignments.append("qualities = NULL")
     assignments.append("updated_at = now()")
     return ", ".join(assignments), values
 

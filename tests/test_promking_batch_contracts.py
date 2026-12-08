@@ -59,6 +59,34 @@ def test_metadata_update_clause_rejects_unknown_fields():
         build_metadata_update_clause(payload.updates, first_param=2)
 
 
+def test_metadata_update_clause_clears_qualities_when_embed_url_updated_alone():
+    payload = BatchMetadataUpdateRequest(
+        video_ids=[1],
+        updates={"embed_url": "https://example.com/full.mp4"},
+    )
+
+    set_sql, values = build_metadata_update_clause(payload.updates, first_param=2)
+
+    assert "embed_url = $2" in set_sql
+    assert "qualities = NULL" in set_sql
+    assert "updated_at = now()" in set_sql
+    assert values == ["https://example.com/full.mp4"]
+
+
+def test_metadata_update_clause_preserves_explicit_qualities_when_provided():
+    payload = BatchMetadataUpdateRequest(
+        video_ids=[1],
+        updates={"embed_url": "https://example.com/full.mp4", "qualities": []},
+    )
+
+    set_sql, values = build_metadata_update_clause(payload.updates, first_param=2)
+
+    assert "embed_url = $2" in set_sql
+    assert "qualities = $3" in set_sql
+    assert "qualities = NULL" not in set_sql
+    assert values == ["https://example.com/full.mp4", []]
+
+
 def test_pornstar_gender_request_rejects_invalid_gender():
     with pytest.raises(ValidationError):
         BatchTaxonomyGenderUpdateRequest(updates=[{"pornstar_id": 1, "gender": "robot"}])
