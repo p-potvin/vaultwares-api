@@ -84,6 +84,7 @@ from ._models import (
 from .taxonomies import get_table_config
 from .media import remote as remote_media
 from .viewers import require_admin
+from .predicted_tags import fetch_for_video as fetch_predicted_categories
 
 router = APIRouter(prefix="/videos", tags=["promking:videos"])
 
@@ -1958,6 +1959,7 @@ async def get_video(
             """,
             video_id,
         )
+        predicted_categories = await fetch_predicted_categories(conn, video_id)
         of_media_row = None
         if row["is_onlyfans"]:
             of_media_row = await conn.fetchrow(
@@ -1999,6 +2001,7 @@ async def get_video(
     payload["pornstars"] = [TermRef(**dict(r)) for r in pornstars]
     payload["studios"] = [TermRef(**dict(r)) for r in studios]
     payload["categories"] = [TermRef(**dict(r)) for r in categories]
+    payload["predicted_categories"] = predicted_categories
     return VideoDetail(**payload)
 
 
