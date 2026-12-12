@@ -279,6 +279,11 @@ class VideoListItem(BaseModel):
     sprite_url: Optional[str] = None
 
 
+class PredictedTermRef(TermRef):
+    """A category the vision tagger predicted for a video (not a human tag); ``score`` is the probe's probability."""
+    score: float
+
+
 class VideoDetail(VideoListItem):
     source: str
     source_url: str
@@ -286,6 +291,8 @@ class VideoDetail(VideoListItem):
     embed_type: EmbedType
     description: Optional[str] = None
     categories: list[TermRef] = Field(default_factory=list)
+    # Never mixed into ``categories``: those are the human tags. Empty until the vision lab writes predictions.
+    predicted_categories: list[PredictedTermRef] = Field(default_factory=list)
     updated_at: datetime
 
 
@@ -555,3 +562,38 @@ class SitemapVideosPageResponse(BaseModel):
     items: list[SitemapVideoItem]
 
 
+
+
+# ── Predicted categories (vision lab write-back, shared-tube docs/video-understanding-plan.md §6 step 2) ──
+
+class PredictedTag(BaseModel):
+    # A label from the lab's visual vocabulary; matched to an existing category by name or slug.
+    label: str = Field(min_length=1, max_length=80)
+    score: float = Field(ge=0.0, le=1.0)
+
+
+class PredictedTagsItem(BaseModel):
+    video_id: int
+    tags: list[PredictedTag] = Field(default_factory=list, max_length=40)
+
+
+class BatchPredictedTagsRequest(BaseModel):
+    # The probe set that made the predictions, e.g. "embeddinggemma-2:picture#v388".
+    model: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.:#@/+-]+$")
+    items: list[PredictedTagsItem] = Field(min_length=1, max_length=1000)
+    # True: a video's earlier predictions from this model that are not in the new list are removed.
+    replace: bool = True
+
+
+class BatchPredictedTagsResponse(BaseModel):
+    videos: int
+    written: int
+    removed: int = 0
+    skipped_human: int = 0
+    unmatched_labels: dict[str, int] = Field(default_factory=dict)
+    errors: list[BatchError] = Field(default_factory=list)
+
+
+class RevertPredictedTagsRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.:#@/+-]+$")
+    video_ids: Optional[list[int]] = None
