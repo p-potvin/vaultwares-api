@@ -72,17 +72,53 @@ def _resolve_profile_key(request: Request, anon_id: Optional[str]) -> tuple[str,
     raise HTTPException(status_code=400, detail="Sign in or pass anon_id")
 
 
+SIGNAL_RULES = {
+    "favourite": {"base": 3.0, "floor": 0.45},
+    "like": {"base": 2.5, "floor": 0.0},
+    "dislike": {"effect": "excluded; every term on the video gets -2.0"},
+    "dismissal": {"effect": "excluded; every term on the video gets -2.0"},
+    "play": {
+        "completed_or_70pct": 2.0,
+        "25pct_or_120s": "0.5 + min(1, ratio)",
+        "15s": 0.25,
+        "under_15s": 0.0,
+    },
+    "merge": "a video's weight is the max over its signals, not the sum",
+}
+
+
 async def _gather_signals(
     user_id: Optional[int],
     anon_id: Optional[str],
     profile_key: str,
+    events: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
+    """Positive per-video weights, negatives and counts.
+
+    Pass `events` to also collect every raw signal with its weight breakdown
+    (the Taste Profile debug view).
+    """
     now = datetime.now(timezone.utc)
     pool = await get_pool()
     pos_weights: dict[int, float] = {}
+    pos_source: dict[int, str] = {}
     neg_ids: set[int] = set()
     watched_ids: set[int] = set()
     counts = {"favourites": 0, "likes": 0, "dislikes": 0, "plays": 0, "dismissals": 0}
+
+    def _record(kind: str, vid: int, created: Any, base: float, weight: float, **extra: Any) -> None:
+        if weight > pos_weights.get(vid, 0.0):
+            pos_weights[vid] = weight
+            pos_source[vid] = kind
+        if events is not None:
+            age = max(0.0, (now - created).total_seconds() / 86400.0) if created else 0.0
+            events.append({
+                "type": kind, "video_id": vid,
+                "at": created.isoformat() if created else None,
+                "age_days": round(age, 2), "base": round(base, 3),
+                "decay": round(0.5 ** (age / HALF_LIFE_DAYS), 4),
+                "weight": round(weight, 4), **extra,
+            })
 
     async with pool.acquire() as conn:
         if user_id is not None:
@@ -94,7 +130,7 @@ async def _gather_signals(
                 vid = int(r["video_id"])
                 counts["favourites"] += 1
                 age = max(0.0, (now - r["created_at"]).total_seconds() / 86400.0) if r["created_at"] else 0.0
-                pos_weights[vid] = max(pos_weights.get(vid, 0.0), decay_weight(3.0, age, floor=0.45))
+                _record("favourite", vid, r["created_at"], 3.0, decay_weight(3.0, age, floor=0.45))
 
         if user_id is not None or anon_id:
             react_rows = await conn.fetch(
@@ -113,18 +149,31 @@ async def _gather_signals(
                 if rtype == "like":
                     counts["likes"] += 1
                     age = max(0.0, (now - r["created_at"]).total_seconds() / 86400.0) if r["created_at"] else 0.0
-                    pos_weights[vid] = max(pos_weights.get(vid, 0.0), decay_weight(2.5, age))
+                    _record("like", vid, r["created_at"], 2.5, decay_weight(2.5, age))
                 elif rtype == "dislike":
                     counts["dislikes"] += 1
                     neg_ids.add(vid)
+                    if events is not None:
+                        events.append({"type": "dislike", "video_id": vid,
+                                       "at": r["created_at"].isoformat() if r["created_at"] else None,
+                                       "weight": -2.0})
 
+            # The player sends a start row (0 s) and then progress rows holding
+            # the seconds watched since the previous one, so a viewing is the
+            # SUM of a video's rows, not any single row.
             play_rows = await conn.fetch(
                 """
-                SELECT vp.video_id, vp.duration_watched, vp.completed, vp.created_at, v.duration_seconds
+                SELECT vp.video_id,
+                       COALESCE(SUM(vp.duration_watched), 0) AS duration_watched,
+                       COALESCE(MAX(vp.completed), 0) AS completed,
+                       MAX(vp.created_at) AS created_at,
+                       COUNT(*) FILTER (WHERE COALESCE(vp.duration_watched, 0) = 0) AS starts,
+                       MAX(v.duration_seconds) AS duration_seconds
                   FROM video_plays vp
                   JOIN videos v ON v.id = vp.video_id
                  WHERE ($1::int IS NOT NULL AND vp.user_id = $1)
                     OR ($2::text IS NOT NULL AND vp.anon_id = $2)
+                 GROUP BY vp.video_id
                 """,
                 user_id,
                 anon_id,
@@ -132,7 +181,7 @@ async def _gather_signals(
             for r in play_rows:
                 vid = int(r["video_id"])
                 watched_ids.add(vid)
-                counts["plays"] += 1
+                counts["plays"] += max(1, int(r["starts"] or 0))
                 dur_w = float(r["duration_watched"] or 0.0)
                 dur_t = float(r["duration_seconds"] or 0.0)
                 ratio = (dur_w / dur_t) if dur_t > 0 else 0.0
@@ -144,26 +193,37 @@ async def _gather_signals(
                     base = 0.25
                 else:
                     base = 0.0
-                if base > 0:
-                    age = max(0.0, (now - r["created_at"]).total_seconds() / 86400.0) if r["created_at"] else 0.0
-                    pos_weights[vid] = max(pos_weights.get(vid, 0.0), decay_weight(base, age))
+                age = max(0.0, (now - r["created_at"]).total_seconds() / 86400.0) if r["created_at"] else 0.0
+                _record(
+                    "play", vid, r["created_at"], base,
+                    decay_weight(base, age) if base > 0 else 0.0,
+                    watched_s=int(dur_w), duration_s=int(dur_t), ratio=round(ratio, 3),
+                    completed=bool(r["completed"]), starts=int(r["starts"] or 0),
+                )
 
         try:
             dis_rows = await conn.fetch(
-                "SELECT video_id FROM taste_dismissals WHERE profile_key = $1",
+                "SELECT video_id, created_at FROM taste_dismissals WHERE profile_key = $1",
                 profile_key,
             )
             for r in dis_rows:
                 counts["dismissals"] += 1
                 neg_ids.add(int(r["video_id"]))
+                if events is not None:
+                    events.append({"type": "dismissal", "video_id": int(r["video_id"]),
+                                   "at": r["created_at"].isoformat() if r["created_at"] else None,
+                                   "weight": -2.0})
         except Exception:
             pass
 
     for nid in neg_ids:
         pos_weights.pop(nid, None)
+        pos_source.pop(nid, None)
+    pos_weights = {vid: w for vid, w in pos_weights.items() if w > 0}
 
     return {
         "pos_weights": pos_weights,
+        "pos_source": pos_source,
         "neg_ids": sorted(neg_ids),
         "watched_ids": sorted(watched_ids),
         "counts": counts,
@@ -438,6 +498,7 @@ async def get_for_you(
     exclude_watched: bool = Query(True),
     limit: int = Query(24, ge=1, le=60),
     offset: int = Query(0, ge=0),
+    explain: bool = Query(False, description="attach score_parts to each item (Taste Profile debug)"),
     _ip: str = Depends(require_tailnet),
 ):
     _key, prof = await _load_or_build_profile(request, site, anon_id, force_rebuild=False)
@@ -531,11 +592,24 @@ async def get_for_you(
         w_fresh = 0.25 if mode == "discover" else 0.10
         final_score = w_vec * v_score + w_tax * tax_score + w_fresh * freshness - 0.5 * anti
 
-        scored_items.append({
+        item = {
             **row,
             "taste_score": round(final_score, 4),
             "reason": " · ".join(reason_parts) if reason_parts else "Recommended for you",
-        })
+        }
+        if explain:
+            item["score_parts"] = {
+                "vector": round(v_score, 4), "taxonomy": round(tax_score, 4),
+                "freshness": round(freshness, 4), "anti": round(anti, 4),
+                "weights": {"vector": w_vec, "taxonomy": w_tax, "freshness": w_fresh, "anti": -0.5},
+                "contrib": {
+                    "vector": round(w_vec * v_score, 4), "taxonomy": round(w_tax * tax_score, 4),
+                    "freshness": round(w_fresh * freshness, 4), "anti": round(-0.5 * anti, 4),
+                },
+                "cluster_id": cid,
+                "source": "vector" if vh else ("fallback" if prof.get("fallback_ids") else "popular"),
+            }
+        scored_items.append(item)
 
     scored_items.sort(key=lambda x: x["taste_score"], reverse=True)
     diversified = apply_diversity_cap(scored_items, max_per_entity=2, window=10)
@@ -632,3 +706,145 @@ async def merge_anon_signals(
             f"user:{uid}",
         )
     return {"ok": True}
+
+
+# ── Taste Profile debug (tailnet /account tab) ─────────────────────────────
+
+@router.get("/debug")
+async def taste_debug(
+    request: Request,
+    site: Site = Query(...),
+    anon_id: Optional[str] = Query(None),
+    events_limit: int = Query(400, ge=10, le=2000),
+    _ip: str = Depends(require_tailnet),
+):
+    """Everything the profile is made of, for eyeballing how the algorithm behaves.
+
+    Recomputes signals and affinities live (no cache write), and reports the
+    cached profile row alongside so drift between the two is visible.
+    """
+    profile_key, uid, clean_anon = _resolve_profile_key(request, anon_id)
+    events: list[dict[str, Any]] = []
+    sig = await _gather_signals(uid, clean_anon, profile_key, events=events)
+    pos_weights: dict[int, float] = sig["pos_weights"]
+    pos_source: dict[int, str] = sig["pos_source"]
+    neg_ids: list[int] = sig["neg_ids"]
+    tax = await _compute_taxonomy_affinities(pos_weights, neg_ids)
+    video_terms: dict[int, dict[str, list[str]]] = tax.pop("video_terms")
+
+    # Per-term raw contributions (before normalisation) and the videos behind them.
+    neg_set = set(neg_ids)
+    contrib: dict[str, dict[str, dict[str, Any]]] = {"pornstars": {}, "studios": {}, "categories": {}}
+    for vid, terms in video_terms.items():
+        delta = -2.0 if vid in neg_set else pos_weights.get(vid, 0.0)
+        for kind in contrib:
+            for slug in terms.get(kind) or []:
+                c = contrib[kind].setdefault(slug, {"raw": 0.0, "videos": 0, "top": []})
+                c["raw"] += delta
+                c["videos"] += 1
+                c["top"].append((delta, vid))
+
+    def _term_rows(kind: str) -> list[dict[str, Any]]:
+        out = []
+        for slug, info in (tax.get(kind) or {}).items():
+            c = contrib[kind].get(slug, {"raw": 0.0, "videos": 0, "top": []})
+            top = sorted(c["top"], key=lambda t: abs(t[0]), reverse=True)[:5]
+            out.append({
+                **info, "raw": round(c["raw"], 4), "videos": c["videos"],
+                "top_videos": [{"video_id": v, "delta": round(d, 4)} for d, v in top],
+            })
+        return sorted(out, key=lambda r: r["score"], reverse=True)
+
+    # Which signal type carries the profile: weight share by winning signal.
+    by_source: dict[str, dict[str, float]] = {}
+    total_pos = sum(pos_weights.values()) or 1.0
+    for vid, w in pos_weights.items():
+        s = by_source.setdefault(pos_source.get(vid, "unknown"), {"videos": 0, "weight": 0.0})
+        s["videos"] += 1
+        s["weight"] += w
+    for s in by_source.values():
+        s["share"] = round(s["weight"] / total_pos, 4)
+        s["weight"] = round(s["weight"], 4)
+
+    # Titles for every video the payload mentions.
+    mentioned = set(pos_weights) | set(neg_set) | {e["video_id"] for e in events}
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        vrows = await conn.fetch(
+            "SELECT id, slug, title, duration_seconds FROM videos WHERE id = ANY($1::int[])",
+            list(mentioned),
+        )
+        cache_row = await conn.fetchrow(
+            "SELECT profile_json, built_at, dirty FROM user_taste_profiles WHERE profile_key = $1 AND site = $2",
+            profile_key,
+            site,
+        )
+        table_counts = await conn.fetchrow(
+            """
+            SELECT (SELECT COUNT(*) FROM user_taste_profiles) AS profiles,
+                   (SELECT COUNT(*) FROM user_taste_profiles WHERE dirty) AS dirty_profiles,
+                   (SELECT COUNT(*) FROM taste_dismissals) AS dismissals
+            """
+        )
+    videos = {int(r["id"]): {"slug": r["slug"], "title": r["title"], "duration_seconds": r["duration_seconds"]} for r in vrows}
+
+    events.sort(key=lambda e: e.get("at") or "", reverse=True)
+    for e in events:
+        e.update(videos.get(e["video_id"], {}))
+
+    cache: dict[str, Any] = {"exists": cache_row is not None}
+    if cache_row is not None:
+        pj = cache_row["profile_json"] if isinstance(cache_row["profile_json"], dict) else {}
+        age_s = (datetime.now(timezone.utc) - cache_row["built_at"]).total_seconds() if cache_row["built_at"] else None
+        cache.update({
+            "built_at": cache_row["built_at"].isoformat() if cache_row["built_at"] else None,
+            "age_s": round(age_s) if age_s is not None else None,
+            "dirty": bool(cache_row["dirty"]),
+            "fresh": bool(age_s is not None and age_s < PROFILE_TTL_S and not cache_row["dirty"]),
+            "clusters": [{k: v for k, v in cl.items() if k != "centroid_b64"} for cl in (pj.get("clusters") or [])],
+            "embedded_positive_count": pj.get("embedded_positive_count") or 0,
+            "has_anti_centroid": bool(pj.get("anti_centroid_b64")),
+            "fallback_ids": len(pj.get("fallback_ids") or []),
+            "watched_ids": len(pj.get("watched_ids") or []),
+            "negative_ids": len(pj.get("negative_ids") or []),
+            "counts": pj.get("counts") or {},
+        })
+
+    top_videos = sorted(pos_weights.items(), key=lambda kv: kv[1], reverse=True)[:60]
+    return {
+        "profile_key": profile_key,
+        "site": site,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "constants": {
+            "half_life_days": HALF_LIFE_DAYS,
+            "profile_ttl_s": PROFILE_TTL_S,
+            "signals": SIGNAL_RULES,
+            "negative_term_delta": -2.0,
+            "affinity_normalisation": "raw term score / max positive raw score, clipped to [-1, 1]",
+            "for_you_weights": {
+                "for_you": {"vector": 0.65, "taxonomy": 0.25, "freshness": 0.10, "anti": -0.5},
+                "discover": {"vector": 0.55, "taxonomy": 0.20, "freshness": 0.25, "anti": -0.5},
+            },
+            "freshness": "exp(-age_days / 45)",
+            "diversity_cap": {"max_per_entity": 2, "window": 10},
+            "max_clusters": 6,
+        },
+        "counts": sig["counts"],
+        "influence": {
+            "by_signal": by_source,
+            "positive_videos": len(pos_weights),
+            "negative_videos": len(neg_ids),
+            "total_positive_weight": round(sum(pos_weights.values()), 4),
+        },
+        "top_weighted_videos": [
+            {"video_id": vid, "weight": round(w, 4), "source": pos_source.get(vid), **videos.get(vid, {}),
+             "terms": video_terms.get(vid, {})}
+            for vid, w in top_videos
+        ],
+        "negatives": [{"video_id": vid, **videos.get(vid, {}), "terms": video_terms.get(vid, {})} for vid in neg_ids],
+        "affinities": {kind: _term_rows(kind) for kind in ("pornstars", "studios", "categories")},
+        "events": events[:events_limit],
+        "events_total": len(events),
+        "cache": cache,
+        "tables": dict(table_counts) if table_counts else {},
+    }
