@@ -10,6 +10,7 @@ Sub-routes:
   /fetcher/runs       — GET: recent fetch_runs rows
   /settings/{site}    — GET/PUT: per-site JSONB settings
   /stats              — GET: videos per source / fetch-run history / dedupe ratio
+  /viewers/me/*       — tube /account tabs: library, history, stats, broaden shelf
   /short-links        — homepage "Feeling Lucky"/"Pick For Me" exe.io/cuty.io links + stats
 
 Schema is owned by `Prom-King/shared-tube/shared/src/db/schema.ts` (Drizzle).
@@ -41,6 +42,8 @@ from .link_sharing import router as link_sharing_router
 from .auth import router as auth_router
 from .rebuild import router as rebuild_router
 from .viewers import router as viewers_router
+from .viewer_profile import router as viewer_profile_router
+from .broaden import router as broaden_router
 from .tpdb import router as tpdb_router
 from .analytics import router as analytics_router
 from .contact import router as contact_router
@@ -61,6 +64,8 @@ router.include_router(link_sharing_router)
 router.include_router(auth_router)
 router.include_router(rebuild_router)
 router.include_router(viewers_router)
+router.include_router(viewer_profile_router)
+router.include_router(broaden_router)
 router.include_router(tpdb_router)
 router.include_router(analytics_router)
 router.include_router(contact_router)
