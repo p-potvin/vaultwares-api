@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import datetime
 from typing import Any, Iterable
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ._models import (
     BatchError,
@@ -243,6 +244,51 @@ async def reject_predicted_category(
     return {"ok": True}
 
 
+#: Verdicts on predictions, for the vision lab's training (operator, Thu, 17 Dec 2026: "all tags, negatives or
+#: positives, will be recycled"). verdict "rejected": an admin removed it (hard negative); "confirmed": a human tag
+#: now exists on the same pair (positive); "open": neither yet. Keyset-paged on (video_id, category_id).
+VERDICTS_SQL = """
+SELECT p.video_id, p.category_id, c.name, c.slug, p.score, p.model, p.rejected_at, p.updated_at,
+       CASE WHEN p.rejected_at IS NOT NULL THEN 'rejected'
+            WHEN vc.video_id IS NOT NULL THEN 'confirmed'
+            ELSE 'open' END AS verdict
+  FROM video_predicted_categories p
+  JOIN categories c ON c.id = p.category_id
+  LEFT JOIN video_categories vc ON vc.video_id = p.video_id AND vc.category_id = p.category_id
+ WHERE (p.video_id, p.category_id) > ($1::int, $2::int)
+   AND ($3::timestamptz IS NULL OR p.updated_at >= $3::timestamptz)
+   AND ($4::text IS NULL OR p.model = $4::text)
+   AND ($5::boolean OR p.rejected_at IS NOT NULL OR vc.video_id IS NOT NULL)
+ ORDER BY p.video_id, p.category_id
+ LIMIT $6
+"""
+
+
+@router.get("/batch/predicted-categories/verdicts")
+async def predicted_category_verdicts(
+    after_video: int = 0,
+    after_category: int = 0,
+    since: datetime | None = None,
+    model: str | None = None,
+    include_open: bool = False,
+    limit: int = Query(default=1000, ge=1, le=5000),
+    _admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    """Read-only: predictions with a human verdict (rejected = negative, confirmed = positive), for training.
+    ``include_open`` adds the ones nobody judged yet. Page with ``next`` until it is null."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await ensure_schema(conn)
+        rows = await conn.fetch(VERDICTS_SQL, after_video, after_category, since, model, include_open, limit)
+    items = [{"video_id": r["video_id"], "category_id": r["category_id"], "name": r["name"], "slug": r["slug"],
+              "score": round(float(r["score"]), 4), "model": r["model"], "verdict": r["verdict"],
+              "rejected_at": r["rejected_at"].isoformat() if r["rejected_at"] else None,
+              "updated_at": r["updated_at"].isoformat()} for r in rows]
+    nxt = ({"after_video": rows[-1]["video_id"], "after_category": rows[-1]["category_id"]}
+           if len(rows) == limit else None)
+    return {"items": items, "next": nxt}
+
+
 async def fetch_for_video(conn: asyncpg.Connection, video_id: int) -> list[PredictedTermRef]:
     """A video's live predictions for its page, best first: not rejected, not already a human tag, category
     usable. Empty (never an error) when the table doesn't exist yet, so the video page can't break on it."""
@@ -274,4 +320,4 @@ PREDICTED_NAMES_SQL = """(SELECT array_agg(c.name ORDER BY p.score DESC)
       AND c.deleted_at IS NULL AND c.disabled = false AND c.undesirable = false)"""
 
 
-__all__ = ["router", "ensure_schema", "fetch_for_video", "resolve_labels", "PREDICTED_NAMES_SQL"]
+__all__ = ["router", "ensure_schema", "fetch_for_video", "resolve_labels", "PREDICTED_NAMES_SQL", "VERDICTS_SQL"]

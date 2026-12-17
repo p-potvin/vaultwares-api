@@ -1,11 +1,13 @@
 """Predicted categories from the vision lab: label matching, payload limits, search text order."""
 
+import re
+
 import pytest
 from pydantic import ValidationError
 
 from app.routers.promking._models import BatchPredictedTagsRequest, VideoDetail
 from app.routers.promking.ai.docs import build_video_doc
-from app.routers.promking.predicted_tags import PREDICTED_SCHEMA, resolve_labels, slugify
+from app.routers.promking.predicted_tags import PREDICTED_SCHEMA, VERDICTS_SQL, resolve_labels, router, slugify
 
 
 def cat(id, name, slug=None, merged=None, disabled=False, undesirable=False, deleted=None):
@@ -73,3 +75,15 @@ def test_schema_keeps_rejections_and_cascades():
     assert "create table if not exists video_predicted_categories" in s
     assert "rejected_at" in s and s.count("on delete cascade") == 2
     assert "primary key (video_id, category_id)" in s
+
+
+def test_verdicts_route_is_read_only_admin_and_keyset_paged():
+    route = next(r for r in router.routes if r.path.endswith("/batch/predicted-categories/verdicts"))
+    assert route.methods == {"GET"}
+    deps = [d.call.__name__ for d in route.dependant.dependencies]
+    assert "require_admin" in deps
+    s = " ".join(VERDICTS_SQL.lower().split())
+    assert s.startswith("select") and not re.search(r"\b(insert|update|delete)\b", s)
+    assert "(p.video_id, p.category_id) > ($1::int, $2::int)" in s
+    assert "order by p.video_id, p.category_id" in s and "limit $6" in s
+    assert "'rejected'" in s and "'confirmed'" in s and "'open'" in s
