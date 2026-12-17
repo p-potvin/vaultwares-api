@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from .._models import Site
 from ..db import get_pool
@@ -307,6 +308,16 @@ async def ai_suggest(
     return payload
 
 
+def parse_since(value: str) -> datetime:
+    """``updated_since`` as an aware datetime: asyncpg binds ``timestamptz`` parameters only from datetimes (a
+    string made every ``updated_since`` export answer 500). Accepts ISO-8601 with ``Z``; naive times are UTC."""
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="updated_since must be an ISO-8601 timestamp")
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 @router.get("/export-docs")
 async def ai_export_docs(
     cursor_id: int = Query(0, ge=0),
@@ -318,7 +329,7 @@ async def ai_export_docs(
     params: list[Any] = [cursor_id, limit]
     where_extra = ""
     if updated_since:
-        params.append(updated_since)
+        params.append(parse_since(updated_since))
         # A new or rejected prediction changes the document without touching videos.updated_at.
         where_extra = (
             "AND (v.updated_at >= $3::timestamptz OR EXISTS (SELECT 1 FROM video_predicted_categories p "
