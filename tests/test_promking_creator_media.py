@@ -186,3 +186,82 @@ async def test_media_http_routes(tmp_path, monkeypatch):
         # 5. Invalid video_id or missing dir returns 404
         res_none = await client.get("/api/promking/media/onlyfans/111/thumb.jpg")
         assert res_none.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_process_onlyfans_media_respects_concurrency_cap(monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from app.routers.promking.media import processor
+
+    monkeypatch.setenv("PROMKING_MEDIA_CONCURRENCY", "2")
+
+    in_flight = 0
+    max_in_flight = 0
+
+    @asynccontextmanager
+    async def fake_acquire():
+        yield object()
+
+    class FakePool:
+        def acquire(self):
+            return fake_acquire()
+
+    async def fake_thumb(video_id, url):
+        return f"/api/promking/media/onlyfans/{video_id}/thumb.jpg"
+
+    async def fake_preview(video_id, url, duration, **kwargs):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.05)
+            return f"/api/promking/media/onlyfans/{video_id}/preview.mp4"
+        finally:
+            in_flight -= 1
+
+    async def fake_sprite(video_id, url, duration, **kwargs):
+        return (
+            f"/api/promking/media/onlyfans/{video_id}/sprite.jpg",
+            f"/api/promking/media/onlyfans/{video_id}/sprite.vtt",
+            {
+                "tile_width": 160,
+                "tile_height": 90,
+                "tile_count": 30,
+                "tiles_per_row": 6,
+                "interval_seconds": 2.0,
+            },
+        )
+
+    async def fake_upsert(**kwargs):
+        return {"video_id": kwargs["video_id"]}
+
+    async def fake_sync(**kwargs):
+        return None
+
+    monkeypatch.setattr(processor, "download_and_save_thumbnail", fake_thumb)
+    monkeypatch.setattr(processor, "generate_animated_preview", fake_preview)
+    monkeypatch.setattr(processor, "generate_sprite_sheet", fake_sprite)
+    monkeypatch.setattr(processor, "upsert_onlyfans_media", fake_upsert)
+    monkeypatch.setattr(processor, "sync_video_media_urls", fake_sync)
+
+    pool = FakePool()
+    results = await asyncio.gather(
+        *(
+            processor.process_onlyfans_media(
+                i,
+                {
+                    "is_onlyfans": True,
+                    "thumbnail_url": "https://example.com/t.jpg",
+                    "embed_url": "https://example.com/get_file/1.mp4",
+                    "duration_seconds": 60,
+                },
+                pool=pool,
+            )
+            for i in range(6)
+        )
+    )
+
+    assert len(results) == 6
+    assert all(r is not None for r in results)
+    assert max_in_flight == 2
