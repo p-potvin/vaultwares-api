@@ -754,16 +754,18 @@ async def batch_rename_terms(
     async with pool.acquire() as conn:
         for item in payload.renames:
             next_slug = slugify(item.new_slug) if item.new_slug else slugify(item.new_name)
-            # Release any soft-deleted tombstone occupying the target name or slug.
+            # Release any soft-deleted tombstone holding the target slug (slug is the
+            # only unique column). Only the slug is suffixed: a merge tombstone's
+            # name is the alias the fetcher matches on to follow merged_into_id,
+            # so renaming it would orphan the alias.
             deleted_rows = await conn.fetch(
-                f"SELECT id FROM {config.table} WHERE (lower(name) = lower($1) OR slug = $2) AND id <> $3 AND deleted_at IS NOT NULL",
-                item.new_name,
+                f"SELECT id FROM {config.table} WHERE slug = $1 AND id <> $2 AND deleted_at IS NOT NULL",
                 next_slug,
                 item.term_id,
             )
             for dr in deleted_rows:
                 await conn.execute(
-                    f"UPDATE {config.table} SET slug = LEFT(slug, 140) || '-del-' || id, name = LEFT(name, 140) || ' [del ' || id || ']' WHERE id = $1 AND deleted_at IS NOT NULL",
+                    f"UPDATE {config.table} SET slug = LEFT(slug, 140) || '-del-' || id WHERE id = $1 AND deleted_at IS NOT NULL",
                     dr["id"],
                 )
             existing = await conn.fetchrow(
@@ -854,7 +856,7 @@ async def batch_merge_terms(
     if not merge_from:
         return BatchTaxonomyMergeResponse(merged_count=0, video_recount=0)
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         primary = await conn.fetchrow(
             f"SELECT id, undesirable FROM {config.table} WHERE id = $1 AND deleted_at IS NULL",
             payload.primary_id,
@@ -891,6 +893,14 @@ async def batch_merge_terms(
                AND deleted_at IS NULL
              RETURNING id
             """,
+            merge_from,
+            payload.primary_id,
+        )
+        # Aliases already merged into any of the merged-away terms must follow
+        # to the new primary; otherwise they point at a tombstone and the fetcher
+        # (which resolves one hop) attaches new videos to a deleted term.
+        await conn.execute(
+            f"UPDATE {config.table} SET merged_into_id = $2 WHERE merged_into_id = ANY($1::int[])",
             merge_from,
             payload.primary_id,
         )

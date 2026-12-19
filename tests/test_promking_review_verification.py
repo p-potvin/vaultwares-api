@@ -77,6 +77,9 @@ async def test_batch_merge_undesirable_guard_and_cache_invalidation():
     payload = BatchTaxonomyMergeRequest(primary_id=99, merge_from=[100])
     mock_conn = AsyncMock()
     mock_conn.fetchrow.return_value = {"id": 99, "undesirable": True}
+    mock_conn.transaction = MagicMock()
+    mock_conn.transaction.return_value.__aenter__.return_value = None
+    mock_conn.transaction.return_value.__aexit__.return_value = False
     mock_pool = MagicMock()
     mock_pool.acquire.return_value.__aenter__.return_value = mock_conn
 
