@@ -82,15 +82,17 @@ def build_video_doc(
     pornstars: Iterable[str],
     categories: Iterable[str],
     scene_data: Any,
+    predicted_categories: Iterable[str] = (),
 ) -> str:
     """Search text V2 (after vault-raggae 0.50.0 for films): the densest signal first.
 
-    Title, then ``Tags:`` (site categories, then catalogue scene tags, de-duplicated, up to ``MAX_TAGS``), the
+    Title, then ``Tags:`` (site categories, then catalogue scene tags, then the vision lab's predicted categories,
+    de-duplicated, up to ``MAX_TAGS``: human tags always come first), the
     performers and the studio, then one description: the longer of the site's and the catalogue synopsis (never
     both, they are often the same text), boilerplate dropped, cut at ``MAX_DESCRIPTION`` characters on a word."""
     sdata = parse_scene_data(scene_data) or {}
     tags: dict[str, str] = {}
-    for t in [*categories, *scene_tags(sdata)]:
+    for t in [*categories, *scene_tags(sdata), *predicted_categories]:
         name = str(t or "").strip()
         if name and name.lower() not in tags:
             tags[name.lower()] = name

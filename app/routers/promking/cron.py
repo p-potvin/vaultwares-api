@@ -85,7 +85,59 @@ async def _reload_jobs() -> None:
                 id=f"promking:{site}:{source}",
                 replace_existing=True,
             )
+    _add_neighbor_jobs()
     log.info("promking APScheduler jobs reloaded: %d", len(_scheduler.get_jobs()))
+
+
+# Job ids without ":" so get_scheduled_jobs() (which parses promking:{site}:{source})
+# never lists them as fetch schedules.
+NEIGHBOR_DAILY_JOB = "promking-neighbors-daily"
+NEIGHBOR_AFTER_FETCH_JOB = "promking-neighbors-after-fetch"
+NEIGHBOR_STARTUP_JOB = "promking-neighbors-startup"
+
+
+async def _neighbor_check() -> None:
+    # Local import: broaden pulls in the viewer/taste routers.
+    from .broaden import maybe_rebuild_neighbors
+
+    await maybe_rebuild_neighbors(force=False)
+
+
+def _add_neighbor_jobs() -> None:
+    """Broaden-shelf similarity index upkeep. Every run is hash-checked, so the
+    daily and startup runs are no-ops unless scenes or entities changed."""
+    if _scheduler is None:
+        return
+    from datetime import datetime, timedelta, timezone
+
+    from apscheduler.triggers.date import DateTrigger
+
+    # 14:20 UTC: after the morning (Eastern) fetch window.
+    _scheduler.add_job(_neighbor_check, CronTrigger(hour=14, minute=20), id=NEIGHBOR_DAILY_JOB, replace_existing=True)
+    if _scheduler.get_job(NEIGHBOR_STARTUP_JOB) is None:
+        _scheduler.add_job(
+            _neighbor_check,
+            DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(minutes=3)),
+            id=NEIGHBOR_STARTUP_JOB,
+            replace_existing=True,
+        )
+
+
+def _schedule_neighbor_check_after_fetch(delay_minutes: int = 10) -> None:
+    """Debounced: each finished fetch pushes the check back, so a morning of
+    back-to-back source runs triggers one rebuild after the last one."""
+    if _scheduler is None:
+        return
+    from datetime import datetime, timedelta, timezone
+
+    from apscheduler.triggers.date import DateTrigger
+
+    _scheduler.add_job(
+        _neighbor_check,
+        DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(minutes=delay_minutes)),
+        id=NEIGHBOR_AFTER_FETCH_JOB,
+        replace_existing=True,
+    )
 
 
 async def _scheduled_run(site: str, source: str, pages: int) -> None:
@@ -103,7 +155,10 @@ async def _scheduled_run(site: str, source: str, pages: int) -> None:
         stop_consecutive_duplicates=5,
         stop_total_duplicates=10,
     )
-    await _drive_subprocess(state)
+    try:
+        await _drive_subprocess(state)
+    finally:
+        _schedule_neighbor_check_after_fetch()
 
 
 async def reload_jobs() -> None:

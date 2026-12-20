@@ -3,12 +3,14 @@ Prom-King router — mounts /api/promking/* under the FastAPI auth-bridge.
 
 Sub-routes:
   /videos             — read + write video rows in the `promking` Postgres DB
+  /videos/batch/predicted-categories — vision lab write-back (predicted tags, kept apart from human tags)
   /taxonomies/{kind}  — pornstars / studios / categories CRUD
   /fetcher/run        — POST: spawn shared-tube fetcher CLI as a subprocess
   /fetcher/stream/{id}— GET (SSE): relay NDJSON from the running subprocess
   /fetcher/runs       — GET: recent fetch_runs rows
   /settings/{site}    — GET/PUT: per-site JSONB settings
   /stats              — GET: videos per source / fetch-run history / dedupe ratio
+  /viewers/me/*       — tube /account tabs: library, history, stats, broaden shelf
   /short-links        — homepage "Feeling Lucky"/"Pick For Me" exe.io/cuty.io links + stats
 
 Schema is owned by `Prom-King/shared-tube/shared/src/db/schema.ts` (Drizzle).
@@ -30,6 +32,7 @@ See:
 from fastapi import APIRouter
 
 from .videos import router as videos_router
+from .predicted_tags import router as predicted_tags_router
 from .taxonomies import router as taxonomies_router
 from .fetcher import router as fetcher_router
 from .settings_routes import router as settings_router
@@ -39,6 +42,8 @@ from .link_sharing import router as link_sharing_router
 from .auth import router as auth_router
 from .rebuild import router as rebuild_router
 from .viewers import router as viewers_router
+from .viewer_profile import router as viewer_profile_router
+from .broaden import router as broaden_router
 from .tpdb import router as tpdb_router
 from .analytics import router as analytics_router
 from .contact import router as contact_router
@@ -49,6 +54,7 @@ from .ai import router as ai_router
 
 router = APIRouter(prefix="/api/promking", tags=["promking"])
 router.include_router(videos_router)
+router.include_router(predicted_tags_router)
 router.include_router(taxonomies_router)
 router.include_router(fetcher_router)
 router.include_router(settings_router)
@@ -58,6 +64,8 @@ router.include_router(link_sharing_router)
 router.include_router(auth_router)
 router.include_router(rebuild_router)
 router.include_router(viewers_router)
+router.include_router(viewer_profile_router)
+router.include_router(broaden_router)
 router.include_router(tpdb_router)
 router.include_router(analytics_router)
 router.include_router(contact_router)

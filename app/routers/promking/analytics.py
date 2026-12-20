@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from .db import get_pool
@@ -101,49 +102,97 @@ async def log_ad_click(payload: AdClickRequest):
     return {"ok": True}
 
 
+async def _reaction_totals(conn, video_id: int) -> dict[str, int]:
+    """Upstream counts plus this site's own viewer reactions, kept apart and summed."""
+    row = await conn.fetchrow(
+        """
+        SELECT COALESCE(v.upstream_likes, 0)::int AS ul,
+               COALESCE(v.upstream_dislikes, 0)::int AS ud,
+               (SELECT COUNT(*) FROM video_reactions r WHERE r.video_id = v.id AND r.reaction_type = 'like')::int AS ll,
+               (SELECT COUNT(*) FROM video_reactions r WHERE r.video_id = v.id AND r.reaction_type = 'dislike')::int AS ld
+          FROM videos v
+         WHERE v.id = $1
+        """,
+        video_id,
+    )
+    if not row:
+        return {"likes": 0, "dislikes": 0, "upstream_likes": 0, "upstream_dislikes": 0, "local_likes": 0, "local_dislikes": 0}
+    return {
+        "likes": row["ul"] + row["ll"],
+        "dislikes": row["ud"] + row["ld"],
+        "upstream_likes": row["ul"],
+        "upstream_dislikes": row["ud"],
+        "local_likes": row["ll"],
+        "local_dislikes": row["ld"],
+    }
+
+
+async def _my_reaction(conn, video_id: int, user_id: Optional[int], anon_id: Optional[str]) -> Optional[str]:
+    if user_id:
+        return await conn.fetchval(
+            "SELECT reaction_type FROM video_reactions WHERE video_id = $1 AND user_id = $2 ORDER BY id DESC LIMIT 1",
+            video_id, user_id,
+        )
+    if anon_id:
+        return await conn.fetchval(
+            "SELECT reaction_type FROM video_reactions WHERE video_id = $1 AND anon_id = $2 AND user_id IS NULL ORDER BY id DESC LIMIT 1",
+            video_id, anon_id,
+        )
+    return None
+
+
 @router.get("/videos/{video_id}/reaction")
-async def get_video_reaction_stats(video_id: int):
+async def get_video_reaction_stats(video_id: int, request: Request, anon_id: Optional[str] = Query(None)):
+    """Totals, plus `mine` (like / dislike / null) for the caller when identifiable."""
+    user_id = optional_viewer_id(request)
     pool = await get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT
-                (SELECT COALESCE(upstream_likes, 0) FROM videos WHERE id = $1)
-                    + (SELECT COUNT(*) FROM video_reactions WHERE video_id = $1 AND reaction_type = 'like') AS likes,
-                (SELECT COALESCE(upstream_dislikes, 0) FROM videos WHERE id = $1)
-                    + (SELECT COUNT(*) FROM video_reactions WHERE video_id = $1 AND reaction_type = 'dislike') AS dislikes
-            """,
-            video_id,
-        )
-    return {
-        "likes": int(row["likes"] or 0) if row else 0,
-        "dislikes": int(row["dislikes"] or 0) if row else 0,
-    }
+        totals = await _reaction_totals(conn, video_id)
+        mine = await _my_reaction(conn, video_id, user_id, (anon_id or "").strip() or None)
+    return {**totals, "mine": mine}
 
 
 @router.post("/videos/{video_id}/reaction")
 async def record_video_reaction(video_id: int, payload: VideoReactionRequest, request: Request):
+    """Set the caller's reaction: 'like', 'dislike', or 'none' to take it back.
+
+    One reaction per viewer per video, keyed by the account when signed in and
+    by anon_id otherwise. A click with neither is refused rather than counted,
+    so a reload-and-click loop can't stuff the totals.
+    """
     pool = await get_pool()
     reaction_type = payload.reaction_type.lower()
-    if reaction_type not in ("like", "dislike"):
-        raise HTTPException(status_code=400, detail="Reaction must be 'like' or 'dislike'")
+    if reaction_type not in ("like", "dislike", "none"):
+        raise HTTPException(status_code=400, detail="Reaction must be 'like', 'dislike' or 'none'")
 
-    effective_user_id = optional_viewer_id(request) or payload.user_id
+    effective_user_id = optional_viewer_id(request)
+    anon_id = (payload.anon_id or "").strip() or None
+    if not effective_user_id and not anon_id:
+        raise HTTPException(status_code=400, detail="Sign in or pass anon_id")
 
     async with pool.acquire() as conn:
-        # Verify video exists
         v = await conn.fetchval("SELECT id FROM videos WHERE id = $1", video_id)
         if not v:
             raise HTTPException(status_code=404, detail="Video not found")
 
         if effective_user_id:
-            # Check unique by user_id
+            key_sql, key_val = "user_id = $2", effective_user_id
+        else:
+            key_sql, key_val = "anon_id = $2 AND user_id IS NULL", anon_id
+
+        async with conn.transaction():
             existing_id = await conn.fetchval(
-                "SELECT id FROM video_reactions WHERE video_id = $1 AND user_id = $2",
+                f"SELECT id FROM video_reactions WHERE video_id = $1 AND {key_sql} ORDER BY id DESC LIMIT 1",
                 video_id,
-                effective_user_id,
+                key_val,
             )
-            if existing_id:
+            if reaction_type == "none":
+                await conn.execute(
+                    f"DELETE FROM video_reactions WHERE video_id = $1 AND {key_sql}",
+                    video_id,
+                    key_val,
+                )
+            elif existing_id:
                 await conn.execute(
                     "UPDATE video_reactions SET reaction_type = $2, created_at = now() WHERE id = $1",
                     existing_id,
@@ -151,75 +200,49 @@ async def record_video_reaction(video_id: int, payload: VideoReactionRequest, re
                 )
             else:
                 await conn.execute(
-                    "INSERT INTO video_reactions (video_id, user_id, reaction_type) VALUES ($1, $2, $3)",
+                    "INSERT INTO video_reactions (video_id, user_id, anon_id, reaction_type) VALUES ($1, $2, $3, $4)",
                     video_id,
                     effective_user_id,
+                    anon_id,
                     reaction_type,
                 )
-        elif payload.anon_id:
-            # Check unique by anon_id
-            existing_id = await conn.fetchval(
-                "SELECT id FROM video_reactions WHERE video_id = $1 AND anon_id = $2",
-                video_id,
-                payload.anon_id,
-            )
-            if existing_id:
-                await conn.execute(
-                    "UPDATE video_reactions SET reaction_type = $2, created_at = now() WHERE id = $1",
-                    existing_id,
-                    reaction_type,
-                )
-            else:
-                await conn.execute(
-                    "INSERT INTO video_reactions (video_id, anon_id, reaction_type) VALUES ($1, $2, $3)",
-                    video_id,
-                    payload.anon_id,
-                    reaction_type,
-                )
-        else:
-            # Guest click with no identifiers
-            await conn.execute(
-                "INSERT INTO video_reactions (video_id, reaction_type) VALUES ($1, $2)",
-                video_id,
-                reaction_type,
-            )
 
-        # Get updated stats (combined upstream + local viewer reactions)
-        v_row = await conn.fetchrow(
-            "SELECT COALESCE(upstream_likes, 0) AS ul, COALESCE(upstream_dislikes, 0) AS ud FROM videos WHERE id = $1",
-            video_id,
-        )
-        likes = await conn.fetchval(
-            "SELECT COUNT(*) FROM video_reactions WHERE video_id = $1 AND reaction_type = 'like'",
-            video_id,
-        )
-        dislikes = await conn.fetchval(
-            "SELECT COUNT(*) FROM video_reactions WHERE video_id = $1 AND reaction_type = 'dislike'",
-            video_id,
-        )
-        p_key = f"user:{effective_user_id}" if effective_user_id else (f"anon:{payload.anon_id}" if payload.anon_id else None)
-        if p_key:
-            try:
-                await conn.execute("UPDATE user_taste_profiles SET dirty = true WHERE profile_key = $1", p_key)
-            except Exception:
-                pass
+        totals = await _reaction_totals(conn, video_id)
+        p_key = f"user:{effective_user_id}" if effective_user_id else f"anon:{anon_id}"
+        try:
+            await conn.execute("UPDATE user_taste_profiles SET dirty = true WHERE profile_key = $1", p_key)
+        except Exception:
+            pass
 
-    return {
-        "ok": True,
-        "likes": int(likes or 0) + int(v_row["ul"] or 0 if v_row else 0),
-        "dislikes": int(dislikes or 0) + int(v_row["ud"] or 0 if v_row else 0),
-    }
+    return {"ok": True, **totals, "mine": None if reaction_type == "none" else reaction_type}
 
 
 @router.post("/videos/{video_id}/play")
 async def record_video_play(video_id: int, payload: VideoPlayRequest, request: Request):
     pool = await get_pool()
-    effective_user_id = optional_viewer_id(request) or payload.user_id
+    effective_user_id = optional_viewer_id(request)
+    anon_id = payload.anon_id
     async with pool.acquire() as conn:
         # Verify video exists
         v = await conn.fetchval("SELECT id FROM videos WHERE id = $1", video_id)
         if not v:
             raise HTTPException(status_code=404, detail="Video not found")
+
+        # "Pause watch history" (Preferences tab): the play still counts toward
+        # the video's views, but is not tied to the account.
+        if effective_user_id:
+            paused = await conn.fetchval(
+                """
+                SELECT CASE WHEN jsonb_typeof(preferences) = 'object'
+                            THEN COALESCE((preferences->>'history_paused')::boolean, false)
+                            ELSE false END
+                  FROM users WHERE id = $1
+                """,
+                effective_user_id,
+            )
+            if paused:
+                effective_user_id = None
+                anon_id = None
 
         await conn.execute(
             """
@@ -228,7 +251,7 @@ async def record_video_play(video_id: int, payload: VideoPlayRequest, request: R
             """,
             video_id,
             payload.site,
-            payload.anon_id,
+            anon_id,
             effective_user_id,
             payload.duration_watched,
             payload.completed,

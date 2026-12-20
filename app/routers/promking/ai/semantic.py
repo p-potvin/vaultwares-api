@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from .._models import Site
 from ..db import get_pool
@@ -14,6 +15,7 @@ from ..settings_routes import resolve_pornstar_gender
 from ..videos import build_video_filters
 from . import raggae_client
 from .docs import ALL_SITES, build_video_doc, is_described
+from ..predicted_tags import PREDICTED_NAMES_SQL, ensure_schema as ensure_predicted_schema
 from .hydrate import hydrate_videos_by_ids
 from .tailnet import require_tailnet
 
@@ -306,6 +308,16 @@ async def ai_suggest(
     return payload
 
 
+def parse_since(value: str) -> datetime:
+    """``updated_since`` as an aware datetime: asyncpg binds ``timestamptz`` parameters only from datetimes (a
+    string made every ``updated_since`` export answer 500). Accepts ISO-8601 with ``Z``; naive times are UTC."""
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="updated_since must be an ISO-8601 timestamp")
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 @router.get("/export-docs")
 async def ai_export_docs(
     cursor_id: int = Query(0, ge=0),
@@ -317,10 +329,16 @@ async def ai_export_docs(
     params: list[Any] = [cursor_id, limit]
     where_extra = ""
     if updated_since:
-        params.append(updated_since)
-        where_extra = "AND v.updated_at >= $3::timestamptz"
+        params.append(parse_since(updated_since))
+        # A new or rejected prediction changes the document without touching videos.updated_at.
+        where_extra = (
+            "AND (v.updated_at >= $3::timestamptz OR EXISTS (SELECT 1 FROM video_predicted_categories p "
+            "WHERE p.video_id = v.id AND p.updated_at >= $3::timestamptz))"
+        )
 
     pool = await get_pool()
+    async with pool.acquire() as conn:
+        await ensure_predicted_schema(conn)
     async with pool.acquire() as conn, conn.transaction(readonly=True):
         # Prod DB: bounded read-only page; never waits on (or holds) row locks for long.
         await conn.execute("SET LOCAL statement_timeout = '20s'")
@@ -334,7 +352,8 @@ async def ai_export_docs(
                    (SELECT array_agg(DISTINCT s.name) FROM video_studios vs JOIN studios s ON s.id = vs.studio_id WHERE vs.video_id = v.id AND s.deleted_at IS NULL AND s.disabled = false) AS studios,
                    (SELECT array_agg(DISTINCT p.name) FROM video_pornstars vp JOIN pornstars p ON p.id = vp.pornstar_id WHERE vp.video_id = v.id AND p.deleted_at IS NULL AND p.disabled = false) AS pornstars,
                    (SELECT array_agg(DISTINCT c.name) FROM video_categories vc JOIN categories c ON c.id = vc.category_id WHERE vc.video_id = v.id AND c.deleted_at IS NULL AND c.disabled = false) AS categories,
-                   (SELECT vrs.data FROM vault_raggae_scenes vrs WHERE vrs.video_id = v.id LIMIT 1) AS scene_data
+                   (SELECT vrs.data FROM vault_raggae_scenes vrs WHERE vrs.video_id = v.id LIMIT 1) AS scene_data,
+                   {PREDICTED_NAMES_SQL} AS predicted
               FROM videos v
              WHERE v.id > $1
                AND v.disabled_at IS NULL
@@ -359,6 +378,7 @@ async def ai_export_docs(
             pornstars=r["pornstars"] or [],
             categories=r["categories"] or [],
             scene_data=r["scene_data"],
+            predicted_categories=r["predicted"] or [],
         )
         if not is_described(text):
             skipped_undescribed += 1   # a bare title: left to keyword search (V2 index rule)

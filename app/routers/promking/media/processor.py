@@ -5,7 +5,10 @@ creation exclusively for OnlyFans videos.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import weakref
 from typing import Any
 import asyncpg
 
@@ -15,6 +18,30 @@ from .generator import probe_video_duration, generate_animated_preview, generate
 from .db import upsert_onlyfans_media, sync_video_media_urls, get_onlyfans_media
 
 logger = logging.getLogger("promking.media.processor")
+
+_DEFAULT_MEDIA_CONCURRENCY = 2
+_MEDIA_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+
+
+def _get_media_concurrency_limit() -> int:
+    raw = os.environ.get("PROMKING_MEDIA_CONCURRENCY", str(_DEFAULT_MEDIA_CONCURRENCY))
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return _DEFAULT_MEDIA_CONCURRENCY
+
+
+def _get_media_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limit = _get_media_concurrency_limit()
+    cached = _MEDIA_SEMAPHORES.get(loop)
+    if cached is not None and cached[0] == limit:
+        return cached[1]
+    sem = asyncio.Semaphore(limit)
+    _MEDIA_SEMAPHORES[loop] = (limit, sem)
+    return sem
 
 
 def _find_best_mp4_url(qualities: Any, embed_url: str | None) -> str | None:
@@ -66,6 +93,15 @@ async def process_onlyfans_media(
         logger.debug("Skipping media processing for non-OnlyFans video %s", video_id)
         return None
 
+    async with _get_media_semaphore():
+        return await _process_onlyfans_media_inner(video_id, video_data, pool=pool)
+
+
+async def _process_onlyfans_media_inner(
+    video_id: int,
+    video_data: dict[str, Any],
+    pool: asyncpg.Pool | None = None,
+) -> dict[str, Any] | None:
     if pool is None:
         pool = await get_pool()
 
