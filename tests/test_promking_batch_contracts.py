@@ -99,6 +99,9 @@ async def test_batch_merge_keeps_merged_term_names_as_aliases():
     mock_conn.fetchrow.return_value = {"id": 10}
     mock_conn.fetchval.return_value = 7
     mock_conn.fetch.return_value = [{"id": 20}, {"id": 30}]
+    mock_conn.transaction = MagicMock()
+    mock_conn.transaction.return_value.__aenter__.return_value = None
+    mock_conn.transaction.return_value.__aexit__.return_value = False
     mock_pool = MagicMock()
     mock_pool.acquire.return_value.__aenter__.return_value = mock_conn
 
@@ -111,6 +114,10 @@ async def test_batch_merge_keeps_merged_term_names_as_aliases():
     execute_sqls = [str(call.args[0]) for call in mock_conn.execute.call_args_list]
     assert any("INSERT INTO video_pornstars" in s for s in execute_sqls)
     assert any("DELETE FROM video_pornstars" in s and "pornstar_id = ANY" in s for s in execute_sqls)
+    # Aliases previously merged into 20/30 are re-pointed at the new primary.
+    repoint = [c for c in mock_conn.execute.call_args_list if "SET merged_into_id = $2 WHERE merged_into_id = ANY" in str(c.args[0])]
+    assert len(repoint) == 1
+    assert repoint[0].args[1:] == ([20, 30], 10)
 
 
 @pytest.mark.anyio
@@ -139,6 +146,8 @@ async def test_batch_rename_terms_releases_tombstones_and_returns_canonical_slug
     assert res.updated[0].term_id == 52127
     assert res.updated[0].slug == "angel-youngs"
     assert any("-del-" in str(call.args[0]) for call in mock_conn.execute.call_args_list)
+    # Only the slug is freed: a merge tombstone keeps its name so it stays a working alias.
+    assert not any("[del " in str(call.args[0]) for call in mock_conn.execute.call_args_list)
 
 
 @pytest.mark.anyio
@@ -225,6 +234,9 @@ async def test_batch_merge_rejects_undesirable_primary():
     payload = BatchTaxonomyMergeRequest(primary_id=10, merge_from=[20])
     mock_conn = AsyncMock()
     mock_conn.fetchrow.return_value = {"id": 10, "undesirable": True}
+    mock_conn.transaction = MagicMock()
+    mock_conn.transaction.return_value.__aenter__.return_value = None
+    mock_conn.transaction.return_value.__aexit__.return_value = False
     mock_pool = MagicMock()
     mock_pool.acquire.return_value.__aenter__.return_value = mock_conn
 

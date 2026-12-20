@@ -514,8 +514,9 @@ async def _fetch_local_term_matches(conn, table: str, names: list[str]) -> dict[
           FROM {table} AS match
           LEFT JOIN {table} AS primary_term
             ON primary_term.id = match.merged_into_id
+           AND primary_term.deleted_at IS NULL
          WHERE lower(match.name) = ANY($1::text[])
-           AND (match.deleted_at IS NULL OR match.merged_into_id IS NOT NULL)
+           AND (match.deleted_at IS NULL OR primary_term.id IS NOT NULL)
            AND COALESCE(primary_term.undesirable, match.undesirable, false) = false
         """,
         keys,
@@ -1285,8 +1286,9 @@ async def _attach_terms(conn, video_id: int, v: dict) -> None:
                   FROM {table}
                   LEFT JOIN {table} AS primary_term
                     ON primary_term.id = {table}.merged_into_id
+                   AND primary_term.deleted_at IS NULL
                  WHERE ({table}.slug = $1 OR lower({table}.name) = lower($2))
-                   AND ({table}.deleted_at IS NULL OR {table}.merged_into_id IS NOT NULL)
+                   AND ({table}.deleted_at IS NULL OR primary_term.id IS NOT NULL)
                  ORDER BY ({table}.deleted_at IS NULL) DESC
                  LIMIT 1
                 """,
