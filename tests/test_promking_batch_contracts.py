@@ -268,3 +268,24 @@ async def test_batch_add_taxonomy_filters_undesirable_terms():
     assert "t.deleted_at IS NULL" in insert_sql
 
 
+
+
+@pytest.mark.anyio
+async def test_merged_alias_names_lists_merged_terms_once_without_the_primary_name():
+    from app.routers.promking.taxonomies import _merged_alias_names
+
+    conn = MagicMock()
+    conn.fetch = AsyncMock(
+        return_value=[{"name": "Nata Ocean"}, {"name": "nata gold"}, {"name": "Nata Ocean "}, {"name": ""}, {"name": "Ada B"}]
+    )
+
+    names = await _merged_alias_names(conn, "pornstars", 7, "Nata Gold")
+
+    assert names == ["Ada B", "Nata Ocean"]
+    sql, term_id = conn.fetch.call_args.args
+    assert "merged_into_id = $1" in sql and "FROM pornstars" in sql
+    assert term_id == 7
+
+
+def test_term_ref_aliases_default_to_empty():
+    assert TermRef(id=1, name="Ada", slug="ada").aliases == []

@@ -514,6 +514,7 @@ async def get_term_by_slug(
                 )
                 or 0
             )
+            aliases = await _merged_alias_names(conn, config.table, row["id"], row["name"])
     if row is None:
         raise HTTPException(status_code=404, detail=f"No {kind[:-1]} with slug '{slug}'")
 
@@ -529,7 +530,31 @@ async def get_term_by_slug(
         disabled=bool(row["disabled"]),
         undesirable=bool(row["undesirable"]),
         video_count=video_count,
+        aliases=aliases,
     )
+
+
+async def _merged_alias_names(conn, table: str, term_id: int, primary_name: str) -> list[str]:
+    """Names of the terms merged into ``term_id``, for an "also known as" line.
+
+    A merge leaves the merged-away term as a tombstone whose ``merged_into_id`` points at the
+    primary (batch/merge keeps those links flat). Names equal to the primary's, ignoring case,
+    and repeats are dropped; the rest are sorted case-insensitively.
+    """
+    rows = await conn.fetch(
+        f"SELECT name FROM {table} WHERE merged_into_id = $1 AND id <> $1",
+        term_id,
+    )
+    seen = {primary_name.strip().casefold()}
+    out: list[str] = []
+    for r in rows:
+        name = (r["name"] or "").strip()
+        key = name.casefold()
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+    return sorted(out, key=str.casefold)
 
 
 @router.get("/{kind}/count")
