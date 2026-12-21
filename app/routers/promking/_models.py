@@ -23,6 +23,9 @@ class TermRef(BaseModel):
     disabled: bool = False
     undesirable: bool = False
     video_count: Optional[int] = None
+    # Names of terms merged into this one (tombstones whose merged_into_id points here).
+    # Only filled by the by-slug lookup; empty elsewhere.
+    aliases: list[str] = Field(default_factory=list)
 
 
 class BatchVideoIdsRequest(BaseModel):
