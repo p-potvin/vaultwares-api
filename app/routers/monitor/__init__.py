@@ -37,6 +37,7 @@ PROBE_LOCATION_MAP = {
     "greencloud-vps": "greencloud-vps.json",
     "vps-ovhcloud": "vps-ovhcloud.json",
     "clopeux-desktop": "clopeux-desktop.json",
+    "clopeux-sff": "clopeux-sff.json",
 }
 PROBE_LOCATIONS = set(PROBE_LOCATION_MAP.keys())
 INPUT_TRACKER_MAX_HOURS = 24 * 365 * 20
@@ -315,7 +316,7 @@ def get_host_resources() -> Dict[str, Any]:
     """
     locations_root = _health_root() / "data" / "rollups" / "locations"
     hosts: List[Dict[str, Any]] = []
-    for location_id in ("vps-ovhcloud", "greencloud-vps", "clopeux-desktop"):
+    for location_id in ("vps-ovhcloud", "greencloud-vps", "clopeux-desktop", "clopeux-sff"):
         rollup = _read_json(locations_root / f"{location_id}.json", {}) or {}
         resources = rollup.get("resources") if isinstance(rollup.get("resources"), dict) else {}
         latest = resources.get("latest") if isinstance(resources.get("latest"), dict) else None

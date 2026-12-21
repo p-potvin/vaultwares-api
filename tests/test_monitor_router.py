@@ -437,3 +437,34 @@ def test_monitor_resources_exposes_bounded_host_rollups(monkeypatch, tmp_path):
     assert greencloud["status"] == "missing"
     clopeux = next(host for host in body["hosts"] if host["id"] == "clopeux-desktop")
     assert clopeux["status"] == "missing"
+    clopeux_sff = next(host for host in body["hosts"] if host["id"] == "clopeux-sff")
+    assert clopeux_sff["status"] == "missing"
+
+
+def test_monitor_accepts_clopeux_sff_rollup(monkeypatch, tmp_path):
+    client, health_root, _ = _client(monkeypatch, tmp_path)
+    monkeypatch.setenv("HEALTH_LEDGER_INGEST_SECRET", "test-ingest-secret")
+    payload = {
+        "probe_location_id": "clopeux-sff",
+        "generated_at": "2026-12-21T21:00:00Z",
+        "services": [],
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    timestamp = str(int(time.time()))
+    signature = hmac.new(
+        b"test-ingest-secret",
+        timestamp.encode() + b"." + body,
+        hashlib.sha256,
+    ).hexdigest()
+
+    accepted = client.post(
+        "/monitor/probe-rollups/clopeux-sff",
+        content=body,
+        headers={
+            "content-type": "application/json",
+            "x-health-ledger-timestamp": timestamp,
+            "x-health-ledger-signature": signature,
+        },
+    )
+    assert accepted.status_code == 200
+    assert (health_root / "data" / "rollups" / "locations" / "clopeux-sff.json").exists()
