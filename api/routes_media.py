@@ -301,8 +301,9 @@ async def api_healthz():
     try:
         conn = connections.get("default")
         await asyncio.wait_for(conn.execute_query("SELECT 1"), timeout=2.0)
-    except Exception as exc:
-        return JSONResponse(status_code=503, content={"status": "degraded", "db": "error", "error": str(exc)[:200]})
+    except Exception:
+        logger.exception("Health check database probe failed")
+        return JSONResponse(status_code=503, content={"status": "degraded", "db": "error"})
     return {"status": "ok", "db": "up"}
 
 @router.get("/api/jobs")
@@ -315,8 +316,9 @@ def api_upscaler_status():
         from app.services.upscaler import get_upscaler
         upscaler = get_upscaler()
         return {"available": upscaler.is_available(), "device": upscaler.device, "models": upscaler.get_available_models(), "stats": upscaler.get_stats()}
-    except Exception as e:
-        return {"available": False, "error": str(e)}
+    except Exception:
+        logger.exception("Upscaler status check failed")
+        return {"available": False, "error": "Upscaler unavailable"}
 
 @router.post("/api/open-downloaded")
 def api_open_downloaded(payload: OpenPayload):
@@ -336,7 +338,10 @@ def api_open_downloaded(payload: OpenPayload):
             candidate_path = os.path.normpath(os.path.join(target_dir_real, target_file))
         file_path_real = os.path.realpath(candidate_path)
 
-        if not file_path_real.startswith(target_dir_real + os.sep) and file_path_real != target_dir_real:
+        if file_path_real == target_dir_real:
+            subprocess.Popen(["explorer.exe", target_dir_real])
+            return {"status": "success", "message": "Opened downloaded folder"}
+        if not file_path_real.startswith(target_dir_real + os.sep):
             return {"status": "error", "message": "Invalid target path"}
 
         if os.path.exists(file_path_real):
@@ -345,8 +350,9 @@ def api_open_downloaded(payload: OpenPayload):
 
         subprocess.Popen(["explorer.exe", target_dir_real])
         return {"status": "success", "message": "Target file not found; opened downloaded folder"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    except Exception:
+        logger.exception("Failed to open downloaded path")
+        return {"status": "error", "message": "Failed to open downloaded path"}
 
 @router.post("/scrape")
 def api_scrape(payload: ScrapePayload, request: Request):

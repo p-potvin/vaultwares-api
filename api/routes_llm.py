@@ -60,7 +60,7 @@ async def stream_nvidia_nemotron(payload: dict):
                         yield f"{line}\n"
         except Exception as e:
             logger.exception("Error streaming from NVIDIA API")
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            yield f"data: {json.dumps({'error': 'Upstream LLM stream failed'})}\n\n"
 
 @router.post("/api/llm/nemotron")
 async def chat_nemotron(
@@ -113,7 +113,7 @@ async def chat_nemotron(
                 logger.exception("Error calling NVIDIA API")
                 raise HTTPException(
                     status_code=500,
-                    detail=f"Failed to communicate with NVIDIA: {str(e)}"
+                    detail="Failed to communicate with NVIDIA"
                 )
 
 @router.get("/api/llm/nemotron")

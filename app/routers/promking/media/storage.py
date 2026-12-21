@@ -7,6 +7,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from app.security.safe_paths import UnsafePathError, safe_join
+
 def get_media_base_dir() -> Path:
     """
     Returns the root directory for OnlyFans media files.
@@ -59,11 +61,10 @@ def sanitize_video_id(video_id: int | str) -> int:
 def get_video_media_dir(video_id: int | str) -> Path:
     """Returns the dedicated directory for a specific video's media files."""
     valid_id = sanitize_video_id(video_id)
-    safe_name = os.path.basename(str(valid_id))
-    base = get_media_base_dir().resolve()
-    v_dir = (base / safe_name).resolve()
-    if not v_dir.is_relative_to(base) or v_dir == base:
-        raise ValueError(f"Invalid video directory path for video_id: {video_id}")
+    try:
+        v_dir = safe_join(get_media_base_dir(), str(valid_id))
+    except UnsafePathError:
+        raise ValueError(f"Invalid video directory path for video_id: {video_id}") from None
     v_dir.mkdir(parents=True, exist_ok=True)
     return v_dir
 
@@ -95,11 +96,6 @@ def get_media_file_path(video_id: int | str, filename: str) -> Path | None:
         return None
 
     try:
-        base = get_media_base_dir().resolve()
-        v_dir = get_video_media_dir(video_id)
-        target = (v_dir / safe_filename).resolve()
-        if not target.is_relative_to(base) or not target.is_relative_to(v_dir):
-            return None
-        return target
+        return safe_join(get_video_media_dir(video_id), safe_filename)
     except ValueError:
         return None

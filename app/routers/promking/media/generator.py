@@ -395,7 +395,7 @@ async def _generate_sprite_via_seeks(
     seeks = [min(max_seek, i * interval) for i in range(tile_count)]
     sem = asyncio.Semaphore(_SPRITE_SEEK_CONCURRENCY)
 
-    with tempfile.TemporaryDirectory(prefix=f"pk_sprite_{video_id}_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="pk_sprite_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         frame_paths = [tmp_root / f"tile_{i:03d}.bmp" for i in range(tile_count)]
         results = await asyncio.gather(

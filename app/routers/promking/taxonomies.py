@@ -18,6 +18,7 @@ import io
 from PIL import Image, ImageOps
 
 import asyncpg
+from app.security.safe_paths import UnsafePathError, safe_join
 from .db import get_pool
 from .settings_routes import resolve_pornstar_gender
 from .taxonomy.fuzzy_queue import compute_fuzzy_replace_queue
@@ -127,8 +128,11 @@ async def get_pornstar_avatar(slug: str = Path(...)):
         raise HTTPException(status_code=400, detail="Invalid slug")
 
     cache_dir = _avatar_cache_dir()
-    hit_path = cache_dir / f"{slug}.webp"
-    miss_path = cache_dir / f"{slug}.miss"
+    try:
+        hit_path = safe_join(cache_dir, f"{slug}.webp")
+        miss_path = safe_join(cache_dir, f"{slug}.miss")
+    except UnsafePathError:
+        raise HTTPException(status_code=400, detail="Invalid slug") from None
 
     now = time.time()
     if miss_path.exists() and (now - miss_path.stat().st_mtime) < _AVATAR_MISS_TTL_SECONDS:

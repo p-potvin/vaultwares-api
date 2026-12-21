@@ -57,7 +57,7 @@ async def process_batch(pool, table, rows, kind):
                         f"UPDATE {table} SET image_url = $1, gender = COALESCE(gender, $2::gender) WHERE id = $3",
                         image_url, gender, id_
                     )
-                    logger.info(f"  -> Updated image_url and gender ({gender})")
+                    logger.info("  -> Updated image_url and gender")
                 else:
                     await conn.execute(
                         f"UPDATE {table} SET image_url = $1 WHERE id = $2",

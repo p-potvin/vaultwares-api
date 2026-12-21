@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import logging
 import re
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -19,31 +21,41 @@ from . import raggae_client
 from .tailnet import require_tailnet
 
 router = APIRouter(prefix="/faces", tags=["promking:ai:faces"])
+logger = logging.getLogger(__name__)
 
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
+MAX_IMAGE_REDIRECTS = 3
 
 
 def _norm_key(name: str | None) -> str:
     return re.sub(r"[^a-z0-9]", "", (name or "").lower())
 
 
-def _is_safe_public_url(url: str) -> bool:
+async def _is_safe_public_url(url: str) -> bool:
+    """True only for http(s) URLs whose host resolves exclusively to public (global) addresses."""
     try:
         parsed = urlparse(url)
     except Exception:
         return False
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
-    host = parsed.hostname.lower()
-    if host in ("localhost", "127.0.0.1", "::1"):
+    host = parsed.hostname.lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
         return False
     try:
-        addr = ipaddress.ip_address(host)
-        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, parsed.port or None)
+    except (OSError, UnicodeError, ValueError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            addr = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+        except ValueError:
             return False
-    except ValueError:
-        pass
+        if not addr.is_global:
+            return False
     return True
 
 
@@ -90,7 +102,7 @@ async def _extract_image_bytes(request: Request) -> tuple[bytes, str, Optional[S
         if not isinstance(payload, dict) or not payload.get("image_url"):
             raise HTTPException(status_code=400, detail="Expected image_url in JSON payload")
         image_url = str(payload["image_url"]).strip()
-        if not _is_safe_public_url(image_url):
+        if not await _is_safe_public_url(image_url):
             raise HTTPException(status_code=400, detail="Unsupported image_url")
         p_site = payload.get("site")
         if p_site in ("pkt", "fxv", "oneporn", "sexyprn"):
@@ -100,8 +112,19 @@ async def _extract_image_bytes(request: Request) -> tuple[bytes, str, Optional[S
         if payload.get("k") is not None:
             k = max(1, min(int(payload["k"]), 10))
         try:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                resp = await client.get(image_url)
+            # Redirects are followed by hand so every hop is re-checked against private networks.
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+                current_url = image_url
+                for _ in range(MAX_IMAGE_REDIRECTS + 1):
+                    resp = await client.get(current_url)
+                    if not resp.is_redirect:
+                        break
+                    next_url = urljoin(current_url, resp.headers.get("location", ""))
+                    if not await _is_safe_public_url(next_url):
+                        raise HTTPException(status_code=400, detail="Unsupported image_url redirect")
+                    current_url = next_url
+                else:
+                    raise HTTPException(status_code=400, detail="Too many redirects for image_url")
                 if resp.status_code >= 400:
                     raise HTTPException(status_code=400, detail=f"Failed to fetch image URL ({resp.status_code})")
                 if len(resp.content) > MAX_IMAGE_BYTES:
@@ -113,7 +136,8 @@ async def _extract_image_bytes(request: Request) -> tuple[bytes, str, Optional[S
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Could not download image_url: {exc}") from exc
+            logger.warning("Could not download image_url: %s", exc)
+            raise HTTPException(status_code=400, detail="Could not download image_url") from exc
 
     raise HTTPException(status_code=400, detail="Send image bytes, multipart form, or JSON {image_url}")
 

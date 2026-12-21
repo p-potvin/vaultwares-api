@@ -1,8 +1,11 @@
+import logging
+
 import httpx
 from fastapi import APIRouter, Request, Response
 from api.config import COMFYUI_URL, OLLAMA_URL
 
 router = APIRouter()
+logger = logging.getLogger("vaultwares.api.proxy")
 
 async def _async_proxy(target_url: str, request: Request):
     params = dict(request.query_params)
@@ -20,8 +23,9 @@ async def _async_proxy(target_url: str, request: Request):
                 if k.lower() not in ["content-encoding", "transfer-encoding", "content-length", "access-control-allow-origin"]:
                     resp_headers[k] = v
             return Response(content=resp.content, status_code=resp.status_code, headers=resp_headers)
-        except Exception as e:
-            return Response(content=f"Proxy error: {e}".encode("utf-8"), status_code=502)
+        except Exception:
+            logger.exception("Proxy request to %s failed", target_url)
+            return Response(content=b"Proxy error: upstream request failed", status_code=502)
 
 @router.api_route("/api/huggingface/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
 async def proxy_huggingface(path: str, request: Request):

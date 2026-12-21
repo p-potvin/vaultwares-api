@@ -22,7 +22,9 @@ router = APIRouter(prefix="/contact", tags=["promking:contact"])
 
 CONTACT_RECIPIENT = os.getenv("PROMKING_CONTACT_TO", "admin@sexyprn.lol")
 CONTACT_SENDER_DOMAIN = os.getenv("PROMKING_CONTACT_SENDER_DOMAIN", "sexyprn.lol")
-_EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
+# Domain labels exclude "." so the match is linear (no ambiguous backtracking).
+_EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>.]+(?:\.[^@\s<>.]+)+$")
+_EMAIL_MAX_LEN = 254
 _HEADER_CR_LF = re.compile(r"[\r\n]+")
 
 _RATE_WINDOW_SECONDS = 3600
@@ -96,7 +98,7 @@ async def submit_contact_form(payload: ContactSubmission, request: Request) -> d
         return {"ok": True, "message": "Thank you. Your inquiry has been received."}
 
     clean_email = _clean_header(payload.email)
-    if not _EMAIL_RE.match(clean_email):
+    if len(clean_email) > _EMAIL_MAX_LEN or not _EMAIL_RE.match(clean_email):
         raise HTTPException(status_code=422, detail="Please enter a valid email address.")
 
     if payload.form_type == "dmca" and not (payload.infringing_url and payload.infringing_url.strip()):

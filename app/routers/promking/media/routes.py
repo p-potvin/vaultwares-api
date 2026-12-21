@@ -19,7 +19,8 @@ from starlette.background import BackgroundTask
 
 from ..db import get_pool
 from ..fetcher import _shared_tube_path
-from .storage import get_media_file_path, get_media_base_dir
+from app.security.safe_paths import UnsafePathError, safe_join
+from .storage import get_media_file_path
 from .processor import process_onlyfans_media
 from .db import get_onlyfans_media
 from . import remote
@@ -47,9 +48,8 @@ async def serve_onlyfans_media(
     if not file_path:
         raise HTTPException(status_code=404, detail="Media file not found")
 
-    base = get_media_base_dir().resolve()
-    resolved_file = file_path.resolve()
-    if not resolved_file.is_relative_to(base) or not resolved_file.is_file():
+    resolved_file = file_path
+    if not resolved_file.is_file():
         raise HTTPException(status_code=404, detail="Media file not found")
 
     content_type, _ = mimetypes.guess_type(str(resolved_file))
@@ -164,21 +164,21 @@ async def serve_cached_media(
     if not re.match(r"^[a-f0-9]{64}$", clean_hash):
         raise HTTPException(status_code=400, detail="Invalid media hash format")
 
-    shared_tube = _shared_tube_path()
-    media_root = (shared_tube / "data" / "media").resolve()
-    file_path = (media_root / clean_hash).resolve()
-    meta_path = (media_root / f"{clean_hash}.meta").resolve()
-
-    if not file_path.is_relative_to(media_root) or not meta_path.is_relative_to(media_root):
-        raise HTTPException(status_code=400, detail="Invalid media hash path")
+    media_root = _shared_tube_path() / "data" / "media"
+    try:
+        file_path = safe_join(media_root, clean_hash)
+        meta_path = safe_join(media_root, f"{clean_hash}.meta")
+    except UnsafePathError:
+        raise HTTPException(status_code=400, detail="Invalid media hash path") from None
 
     if not file_path.exists() or not file_path.is_file():
         # Fallback: check if the file was stored under sha256(clean_hash) due to legacy double-hashing
         import hashlib
-        alt_hash = os.path.basename(hashlib.sha256(clean_hash.encode("utf-8")).hexdigest())
-        alt_path = (media_root / alt_hash).resolve()
-        alt_meta = (media_root / f"{alt_hash}.meta").resolve()
-        if not alt_path.is_relative_to(media_root) or not alt_meta.is_relative_to(media_root):
+        alt_hash = hashlib.sha256(clean_hash.encode("utf-8")).hexdigest()
+        try:
+            alt_path = safe_join(media_root, alt_hash)
+            alt_meta = safe_join(media_root, f"{alt_hash}.meta")
+        except UnsafePathError:
             return await _serve_remote_media(clean_hash, request)
         if alt_path.exists() and alt_path.is_file():
             file_path = alt_path

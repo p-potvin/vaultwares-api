@@ -137,9 +137,11 @@ async def reload_cron_jobs() -> dict:
         from .cron import reload_jobs
         await reload_jobs()
         return {"ok": True}
-    except Exception as exc:
+    except Exception:
         # Non-fatal: schedules will apply on next API restart anyway.
-        return {"ok": False, "error": str(exc)}
+        import logging as _log
+        _log.getLogger(__name__).exception("Fetcher cron reload failed")
+        return {"ok": False, "error": "Cron reload failed; schedules apply on next API restart"}
 
 
 @router.get("/cron/jobs")
@@ -351,23 +353,38 @@ async def update_manual_cursor(site: str, source: str, page: int) -> None:
         )
 
 
+# Hostnames that serve the same catalogue; legacy rows may carry any of them.
+_HOST_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("fullvideos.to", "fullvideos.xxx"),
+    ("pxp.cool", "pornxp.bz", "pornxp.fo", "pornxp.com"),
+    ("1porn.tv", "www.1porn.tv"),
+)
+
+
 def _expand_link_aliases(links: list[str]) -> list[str]:
+    """Adds each link's equivalents on aliased hostnames (matched on the parsed host only)."""
+    from urllib.parse import urlsplit, urlunsplit
+
     expanded = set(links)
     for l in links:
-        if "fullvideos.to" in l:
-            expanded.add(l.replace("fullvideos.to", "fullvideos.xxx"))
-        elif "fullvideos.xxx" in l:
-            expanded.add(l.replace("fullvideos.xxx", "fullvideos.to"))
-        if "pxp.cool" in l:
-            expanded.add(l.replace("pxp.cool", "pornxp.bz"))
-            expanded.add(l.replace("pxp.cool", "pornxp.fo"))
-            expanded.add(l.replace("pxp.cool", "pornxp.com"))
-        elif "pornxp.bz" in l or "pornxp.fo" in l or "pornxp.com" in l:
-            expanded.add(re.sub(r"pornxp\.(?:bz|fo|com)", "pxp.cool", l))
-        if "www.1porn.tv" in l:
-            expanded.add(l.replace("www.1porn.tv", "1porn.tv"))
-        elif "1porn.tv" in l and "www.1porn.tv" not in l:
-            expanded.add(l.replace("1porn.tv", "www.1porn.tv"))
+        try:
+            parts = urlsplit(l)
+        except ValueError:
+            continue
+        host = (parts.hostname or "").lower()
+        if not host:
+            continue
+        netloc = parts.netloc.lower()
+        for group in _HOST_ALIAS_GROUPS:
+            # Exact host first, then a subdomain of a member (www.fullvideos.to -> fullvideos.to).
+            matched = host if host in group else next((m for m in group if host.endswith("." + m)), None)
+            if matched is None:
+                continue
+            prefix = host[: len(host) - len(matched)]
+            for alt in group:
+                alt_host = prefix + alt
+                if alt != matched and alt_host != host:
+                    expanded.add(urlunsplit(parts._replace(netloc=netloc.replace(host, alt_host, 1))))
     return list(expanded)
 
 

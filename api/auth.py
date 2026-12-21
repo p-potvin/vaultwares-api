@@ -1,4 +1,6 @@
 import time
+import hashlib
+import hmac
 import secrets
 import ipaddress
 from typing import Optional
@@ -94,12 +96,20 @@ def _get_client_ip(request: Request) -> Optional[str]:
     return ips[-1] if ips else peer_ip
 
 def _hash_api_key(raw_key: str) -> str:
+    """HMAC-SHA256 of the key, keyed with the server-side pepper (hex, 64 chars)."""
     if not raw_key:
         return ""
     if not API_KEY_PEPPER:
         raise HTTPException(status_code=500, detail="API key pepper is not configured")
-    import hashlib
-    return hashlib.sha256((API_KEY_PEPPER + raw_key).encode("utf-8")).hexdigest()
+    return hmac.new(API_KEY_PEPPER.encode("utf-8"), raw_key.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _matches_legacy_api_key_hash(raw_key: str, hashed_key: str) -> bool:
+    """Checks the pre-HMAC format, sha256(pepper + key), so existing keys keep working until re-hashed."""
+    legacy = hashlib.sha256()
+    legacy.update(API_KEY_PEPPER.encode("utf-8"))
+    legacy.update(raw_key.encode("utf-8"))
+    return hmac.compare_digest(legacy.hexdigest(), hashed_key)
 
 def _verify_api_key(raw_key: str, hashed_key: str) -> bool:
     if not raw_key or not hashed_key:
@@ -108,7 +118,9 @@ def _verify_api_key(raw_key: str, hashed_key: str) -> bool:
         raise HTTPException(status_code=500, detail="API key pepper is not configured")
     if hashed_key.startswith("$2"):
         return pwd_context.verify(API_KEY_PEPPER + raw_key, hashed_key)
-    return secrets.compare_digest(_hash_api_key(raw_key), hashed_key)
+    if hmac.compare_digest(_hash_api_key(raw_key), hashed_key):
+        return True
+    return _matches_legacy_api_key_hash(raw_key, hashed_key)
 
 def _create_access_token(user_id: int, username: str, is_admin: bool, ttl_override: int = None) -> str:
     if not JWT_SECRET:
@@ -188,12 +200,14 @@ async def require_auth(
             try:
                 candidate = await ApiKey.get_or_none(id=int(parts[1]))
                 if candidate:
-                    import hmac
                     expected_hash = _hash_api_key(api_key)
                     if hmac.compare_digest(candidate.key_hash, expected_hash):
                         key_row = candidate
                     elif _verify_api_key(api_key, candidate.key_hash):
                         key_row = candidate
+                        # Upgrade a legacy (sha256 / bcrypt) hash to the current HMAC format.
+                        candidate.key_hash = expected_hash
+                        await candidate.save(update_fields=["key_hash"])
             except ValueError:
                 pass
 

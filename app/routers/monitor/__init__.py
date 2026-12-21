@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging as _logging
 import hmac
 import os
 import re
@@ -603,6 +604,7 @@ def get_kiwi_status(check: bool = True) -> Dict[str, Any]:
                 "message": "Kiwi home responded.",
             }
     except (OSError, URLError, TimeoutError) as exc:
+        _logging.getLogger(__name__).warning("Kiwi status check failed for %s: %s", url, exc)
         elapsed_ms = round((time.perf_counter() - started) * 1000)
         return {
             "source": "kiwi",
@@ -610,7 +612,7 @@ def get_kiwi_status(check: bool = True) -> Dict[str, Any]:
             "url": url,
             "checked_at": _utc_now(),
             "duration_ms": elapsed_ms,
-            "message": str(exc),
+            "message": "Kiwi home unreachable.",
         }
 
 

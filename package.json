@@ -30,5 +30,8 @@
   },
   "devDependencies": {
     "prisma": "latest"
+  },
+  "overrides": {
+    "effect": "^3.22.1"
   }
 }
