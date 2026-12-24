@@ -123,7 +123,7 @@ async def ai_search(
     clean_q = q.strip()
     effective_mode = mode
     degraded = False
-    # A date in the query ("blowjob 2021") filters by release date; the vector
+    # A date in the query ("beach 2021") filters by release date; the vector
     # search gets the text without it (the lexical side parses it itself).
     parsed = parse_query_dates(clean_q)
     semantic_q = parsed.text or clean_q
