@@ -1,6 +1,8 @@
 import re
 import secrets
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials
+from jose import jwt as jose_jwt
 from passlib.context import CryptContext
 from app.security.ml_kem import VaultMLKEM
 from db import UserAccount, ApiKey
@@ -15,7 +17,7 @@ from api.config import (
     GATEWAY_REQUIRED_PUBLIC
 )
 from api.auth import (
-    require_auth, pwd_context, _create_access_token, _get_client_ip,
+    require_auth, bearer_scheme, pwd_context, _create_access_token, _get_client_ip,
     _is_trusted_client_ip, _hash_api_key, _verify_api_key
 )
 from api.database import db_available
@@ -134,11 +136,29 @@ async def register(payload: RegisterRequest, request: Request):
     )
 
 @router.get("/auth/me", response_model=MeResponse)
-async def me(principal=Depends(require_auth)):
+async def me(
+    principal=Depends(require_auth),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+):
     if principal.get("kind") != "user":
         raise HTTPException(status_code=401, detail="User token required")
     user = principal["user"]
-    return MeResponse(username=user.username, is_admin=bool(user.is_admin))
+    resp = MeResponse(username=user.username, is_admin=bool(user.is_admin))
+    # Sliding session: require_auth has already verified this token, so its claims
+    # can be read as-is. Past half its life, hand back a fresh one (the admin and
+    # viewer clients store `token` when present), so an active user never hits
+    # the hard expiry mid-session.
+    if credentials and credentials.credentials:
+        try:
+            claims = jose_jwt.get_unverified_claims(credentials.credentials)
+            iat, exp = int(claims.get("iat", 0)), int(claims.get("exp", 0))
+            if exp and iat and exp - int(time.time()) < (exp - iat) / 2:
+                ttl = max(60, exp - iat)
+                resp.token = _create_access_token(user.id, user.username, bool(user.is_admin), ttl_override=ttl)
+                resp.expires_in = ttl
+        except Exception:
+            pass
+    return resp
 
 @router.post("/auth/api-keys", response_model=ApiKeyCreateResponse)
 async def create_api_key(request: Request, payload: ApiKeyCreateRequest, principal=Depends(require_auth)):

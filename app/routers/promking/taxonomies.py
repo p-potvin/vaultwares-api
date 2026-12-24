@@ -19,6 +19,7 @@ from PIL import Image, ImageOps
 
 import asyncpg
 from .db import get_pool
+from .follows import ensure_follows_schema, move_follows
 from .settings_routes import resolve_pornstar_gender
 from .taxonomy.fuzzy_queue import compute_fuzzy_replace_queue
 from ._models import (
@@ -555,6 +556,86 @@ async def _merged_alias_names(conn, table: str, term_id: int, primary_name: str)
         seen.add(key)
         out.append(name)
     return sorted(out, key=str.casefold)
+@router.get("/{kind}/by-slug/{slug}/similar", response_model=list[TermRef])
+async def get_similar_terms(
+    kind: TaxonomyKind = Path(...),
+    slug: str = Path(...),
+    limit: int = Query(8, ge=1, le=24),
+) -> list[TermRef]:
+    """
+    Performers (or studios) like this one, for the last section of a term page.
+
+    Uses `entity_neighbors` (built by broaden.py) first; when a term has no
+    neighbours yet, falls back to co-occurrence: performers who share the most
+    videos with this one (co-stars), or studios that share the most performers.
+    Only enabled, non-undesirable terms with at least one live video.
+    """
+    if kind not in ("pornstars", "studios"):
+        raise HTTPException(status_code=404, detail="similar terms exist for pornstars and studios only")
+    config = get_table_config(kind)
+    t = config.table
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        term_id = await conn.fetchval(
+            f"SELECT id FROM {t} WHERE slug = $1 AND deleted_at IS NULL", slug
+        )
+        if term_id is None:
+            raise HTTPException(status_code=404, detail=f"No {kind[:-1]} with slug '{slug}'")
+        gender_col = "x.gender::text AS gender," if config.has_gender else "NULL::text AS gender,"
+        live_count = (
+            f"(SELECT COUNT(DISTINCT j.video_id) FROM {config.join_table} j "
+            f"JOIN videos v ON v.id = j.video_id AND v.disabled_at IS NULL "
+            f"WHERE j.{config.term_column} = x.id)"
+        )
+        rows = await conn.fetch(
+            f"""
+            SELECT x.id, x.name, x.slug, x.description, x.image_url, {gender_col}
+                   x.disabled, x.undesirable, {live_count} AS video_count
+              FROM entity_neighbors n
+              JOIN {t} x ON x.id = n.neighbor_id
+             WHERE n.kind = $1 AND n.entity_id = $2
+               AND x.deleted_at IS NULL AND x.disabled = false AND x.undesirable = false
+             ORDER BY n.rank
+             LIMIT $3
+            """,
+            kind,
+            term_id,
+            limit * 2,
+        )
+        if not rows:
+            if kind == "pornstars":
+                shared = """
+                    SELECT o.pornstar_id AS id, COUNT(*) AS shared
+                      FROM video_pornstars me
+                      JOIN video_pornstars o ON o.video_id = me.video_id AND o.pornstar_id <> me.pornstar_id
+                     WHERE me.pornstar_id = $1
+                     GROUP BY o.pornstar_id
+                """
+            else:
+                shared = """
+                    SELECT os.studio_id AS id, COUNT(DISTINCT vp2.pornstar_id) AS shared
+                      FROM video_studios ms
+                      JOIN video_pornstars vp ON vp.video_id = ms.video_id
+                      JOIN video_pornstars vp2 ON vp2.pornstar_id = vp.pornstar_id
+                      JOIN video_studios os ON os.video_id = vp2.video_id AND os.studio_id <> ms.studio_id
+                     WHERE ms.studio_id = $1
+                     GROUP BY os.studio_id
+                """
+            rows = await conn.fetch(
+                f"""
+                WITH s AS ({shared})
+                SELECT x.id, x.name, x.slug, x.description, x.image_url, {gender_col}
+                       x.disabled, x.undesirable, {live_count} AS video_count
+                  FROM s JOIN {t} x ON x.id = s.id
+                 WHERE x.deleted_at IS NULL AND x.disabled = false AND x.undesirable = false
+                 ORDER BY s.shared DESC, x.name
+                 LIMIT $2
+                """,
+                term_id,
+                limit * 2,
+            )
+    items = [TermRef(**dict(r)) for r in rows if int(r["video_count"] or 0) > 0]
+    return items[:limit]
 
 
 @router.get("/{kind}/count")
@@ -881,6 +962,8 @@ async def batch_merge_terms(
     if not merge_from:
         return BatchTaxonomyMergeResponse(merged_count=0, video_recount=0)
     pool = await get_pool()
+    async with pool.acquire() as conn:
+        await ensure_follows_schema(conn)
     async with pool.acquire() as conn, conn.transaction():
         primary = await conn.fetchrow(
             f"SELECT id, undesirable FROM {config.table} WHERE id = $1 AND deleted_at IS NULL",
@@ -929,6 +1012,7 @@ async def batch_merge_terms(
             merge_from,
             payload.primary_id,
         )
+        await move_follows(conn, kind, merge_from, [payload.primary_id])
     _hot_terms_cache.clear()
     return BatchTaxonomyMergeResponse(
         merged_count=len(deleted_rows),
@@ -953,6 +1037,7 @@ async def batch_replace_terms(
 
     pool = await get_pool()
     async with pool.acquire() as conn:
+        await ensure_follows_schema(conn)
         async with conn.transaction():
             for pair in payload.pairs:
                 raw_targets = list(pair.target_ids) if pair.target_ids else (
@@ -1015,6 +1100,7 @@ async def batch_replace_terms(
                     pair.source_id,
                     targets[0],
                 )
+                await move_follows(conn, kind, [pair.source_id], targets)
                 await conn.execute(
                     f"DELETE FROM {config.table} WHERE id = $1",
                     pair.source_id,

@@ -169,66 +169,73 @@ async def generate_animated_preview(
         tmp.unlink(missing_ok=True)
         return False
 
-    # Multi-input spliced command
-    cmd = [ffmpeg_bin, "-y"]
-    filter_parts: list[str] = []
-    concat_str = ""
-
-    for i, off in enumerate(offsets):
-        cmd.extend([
-            "-headers", FFMPEG_HEADERS,
-            "-reconnect", "1",
-            "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "5",
-            "-ss", f"{off:.2f}",
-            "-t", f"{capture_duration:.2f}",
-            "-i", video_url,
-        ])
-        filter_parts.append(
-            f"[{i}:v]scale=320:-2,setsar=1,fps=30,trim=duration={capture_duration:.2f},setpts=PTS-STARTPTS[v{i}]"
-        )
-        if audio_available:
+    def build_splice_cmd(offs: list[float]) -> list[str]:
+        cmd = [ffmpeg_bin, "-y"]
+        filter_parts: list[str] = []
+        concat_str = ""
+        for i, off in enumerate(offs):
+            cmd.extend([
+                "-headers", FFMPEG_HEADERS,
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+                "-ss", f"{off:.2f}",
+                "-t", f"{capture_duration:.2f}",
+                "-i", video_url,
+            ])
             filter_parts.append(
-                f"[{i}:a]atrim=duration={capture_duration:.2f},asetpts=PTS-STARTPTS,volume={volume},aformat=sample_rates=44100:channel_layouts=stereo[a{i}]"
+                f"[{i}:v]scale=320:-2,setsar=1,fps=30,trim=duration={capture_duration:.2f},setpts=PTS-STARTPTS[v{i}]"
             )
-            concat_str += f"[v{i}][a{i}]"
-        else:
-            concat_str += f"[v{i}]"
+            if audio_available:
+                filter_parts.append(
+                    f"[{i}:a]atrim=duration={capture_duration:.2f},asetpts=PTS-STARTPTS,volume={volume},aformat=sample_rates=44100:channel_layouts=stereo[a{i}]"
+                )
+                concat_str += f"[v{i}][a{i}]"
+            else:
+                concat_str += f"[v{i}]"
+        a_count = 1 if audio_available else 0
+        filter_parts.append(f"{concat_str}concat=n={len(offs)}:v=1:a={a_count}[outv]{'[outa]' if audio_available else ''}")
+        cmd.extend(["-filter_complex", "; ".join(filter_parts), "-map", "[outv]"])
+        if audio_available:
+            cmd.extend(["-map", "[outa]", "-c:a", "aac", "-b:a", "64k"])
+        cmd.extend([
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "28",
+            "-movflags", "+faststart",
+            str(splice_tmp),
+        ])
+        return cmd
 
-    a_count = 1 if audio_available else 0
-    filter_parts.append(f"{concat_str}concat=n={captures_count}:v=1:a={a_count}[outv]{'[outa]' if audio_available else ''}")
-
-    cmd.extend(["-filter_complex", "; ".join(filter_parts), "-map", "[outv]"])
-    if audio_available:
-        cmd.extend(["-map", "[outa]", "-c:a", "aac", "-b:a", "64k"])
-
-    cmd.extend([
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "28",
-        "-movflags", "+faststart",
-        str(splice_tmp),
-    ])
-
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await _communicate(proc, 90.0)
-        if proc.returncode == 0 and publish(splice_tmp):
-            logger.info("Generated spliced preview.mp4 for video %s (%s bytes)", video_id, preview_file.stat().st_size)
-            return get_media_url(video_id, "preview.mp4")
-        else:
+    # Two spliced attempts before the single-clip fallback (I-04): the usual
+    # failures are a slow CDN (timeout) and a cut past the real end when the
+    # stored duration is too long, so the retry gets more time and stays in the
+    # first 85% of the video.
+    attempts = [(offsets, 90.0)]
+    if duration and duration > captures_count * capture_duration * 2:
+        attempts.append((compute_staggered_capture_offsets(duration * 0.85, captures_count, capture_duration), 150.0))
+    for attempt_no, (offs, timeout_s) in enumerate(attempts, start=1):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *build_splice_cmd(offs),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await _communicate(proc, timeout_s)
+            if proc.returncode == 0 and publish(splice_tmp):
+                logger.info("Generated spliced preview.mp4 for video %s (%s bytes, attempt %d)", video_id, preview_file.stat().st_size, attempt_no)
+                return get_media_url(video_id, "preview.mp4")
             logger.warning(
-                "ffmpeg multi-clip preview generation failed for video %s (code %s): %s, attempting single-clip fallback",
+                "ffmpeg multi-clip preview attempt %d failed for video %s (code %s): %s",
+                attempt_no,
                 video_id,
                 proc.returncode,
                 stderr.decode(errors="replace")[-300:],
             )
-    except Exception as exc:
-        logger.warning("Exception during multi-clip preview for video %s: %s, attempting fallback", video_id, exc)
+        except Exception as exc:
+            logger.warning("Exception during multi-clip preview attempt %d for video %s: %s", attempt_no, video_id, exc)
+        splice_tmp.unlink(missing_ok=True)
+    logger.warning("Multi-clip preview failed for video %s, attempting single-clip fallback", video_id)
     splice_tmp.unlink(missing_ok=True)
 
     # Fallback to single continuous clip with volume reduction

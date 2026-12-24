@@ -43,6 +43,7 @@ from .auth import router as auth_router
 from .rebuild import router as rebuild_router
 from .viewers import router as viewers_router
 from .viewer_profile import router as viewer_profile_router
+from .follows import router as follows_router
 from .broaden import router as broaden_router
 from .tpdb import router as tpdb_router
 from .analytics import router as analytics_router
@@ -65,6 +66,7 @@ router.include_router(auth_router)
 router.include_router(rebuild_router)
 router.include_router(viewers_router)
 router.include_router(viewer_profile_router)
+router.include_router(follows_router)
 router.include_router(broaden_router)
 router.include_router(tpdb_router)
 router.include_router(analytics_router)
