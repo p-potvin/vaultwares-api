@@ -12,7 +12,7 @@ import time
 from typing import Any
 from .db import get_pool
 from .settings_routes import resolve_pornstar_gender
-from .search_rank import KEYWORD_LATERAL, build_keyword_rank, keyword_fields_sql, keyword_parts, parse_query_dates
+from .search_rank import KEYWORD_LATERAL, build_keyword_coverage, build_keyword_rank, keyword_fields_sql, keyword_parts, parse_query_dates
 
 
 async def is_admin_request(request: Request) -> bool:
@@ -318,7 +318,7 @@ def build_video_filters_ranked(
                     # All words across the four fields, checked only for the
                     # candidates (inside the IN) — in the outer WHERE, Postgres
                     # evaluated the lookups for every video in the table (6-7s).
-                    coverage_sql, _ = build_keyword_rank(phrase, kw_words or [phrase], add_param, alias="kc")
+                    coverage_sql = build_keyword_coverage(kw_words or [phrase], add_param, alias="kc")
                     where.append(
                         f"videos.id IN (SELECT cand.video_id FROM ({union_sql}) cand "
                         f"CROSS JOIN LATERAL {keyword_fields_sql('cand.video_id')} kc WHERE {coverage_sql})"
@@ -326,7 +326,8 @@ def build_video_filters_ranked(
                 else:
                     where.append(f"videos.id IN ({union_sql})")
                 joins.append(KEYWORD_LATERAL)
-                _, rank_sql = build_keyword_rank(phrase, kw_words or [phrase], add_param)
+                rank_sql, rank_anchor = build_keyword_rank(phrase, kw_words or [phrase], add_param)
+                where.append(rank_anchor)
     if pornstar:
         joins.extend(
             [

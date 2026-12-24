@@ -1,6 +1,6 @@
 from datetime import date
 
-from app.routers.promking.search_rank import build_keyword_rank, keyword_parts, parse_query_dates
+from app.routers.promking.search_rank import build_keyword_coverage, build_keyword_rank, keyword_parts, parse_query_dates
 from app.routers.promking.videos import build_video_filters_ranked
 
 TODAY = date(2026, 12, 16)
@@ -43,7 +43,8 @@ def test_rank_sql_requires_all_words():
         params.append(v)
         return f"${len(params)}"
 
-    coverage, rank = build_keyword_rank("lazy blondes", ["lazy", "blondes"], add)
+    coverage = build_keyword_coverage(["lazy", "blondes"], add)
+    rank, _anchor = build_keyword_rank("lazy blondes", ["lazy", "blondes"], add)
     assert coverage.count(" AND ") == 1
     assert "GREATEST(" in rank and "%lazy blondes%" in params
 

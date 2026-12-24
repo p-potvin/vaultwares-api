@@ -180,16 +180,31 @@ def keyword_fields_sql(id_expr: str) -> str:
 KEYWORD_LATERAL = f"LEFT JOIN LATERAL {keyword_fields_sql('videos.id')} kw ON true"
 
 
+def build_keyword_coverage(words: list[str], add_param: Callable[[object], str], alias: str = "kw") -> str:
+    """Every word is found in at least one field of the lateral row.
+
+    Adds only the parameters it uses: Postgres rejects a statement that is sent a
+    parameter it never mentions ("could not determine data type of parameter $n").
+    """
+    params = [add_param(f"%{w}%") for w in words]
+    clauses = [
+        f"({alias}.t LIKE {p} OR {alias}.ps LIKE {p} OR {alias}.st LIKE {p} OR {alias}.ca LIKE {p})" for p in params
+    ]
+    return "(" + " AND ".join(clauses) + ")" if clauses else "TRUE"
+
+
 def build_keyword_rank(
     phrase: str,
     words: list[str],
     add_param: Callable[[object], str],
     alias: str = "kw",
 ) -> tuple[str, str]:
-    """(coverage_sql, rank_sql) over the `kw` lateral row.
+    """(rank_sql, anchor_sql) over the `kw` lateral row.
 
-    coverage_sql: every word is found in at least one field.
     rank_sql: the relevance score described in the module docstring.
+    anchor_sql: always true; put it in the WHERE clause. It mentions every rank
+    parameter, so the same parameter list also works for queries that don't order
+    by relevance (counts, existence checks, other sorts).
     """
     p_phrase = add_param(f"%{phrase}%")
     p_exact_term = add_param(f"% | {phrase} | %")
@@ -219,8 +234,5 @@ def build_keyword_rank(
     best = f"GREATEST({', '.join(fields)})"
     rank_sql = f"({best} + 0.5 * (({' + '.join(fields)}) - {best}))"
 
-    coverage = [
-        f"({alias}.t LIKE {p} OR {alias}.ps LIKE {p} OR {alias}.st LIKE {p} OR {alias}.ca LIKE {p})" for p in word_params
-    ]
-    coverage_sql = "(" + " AND ".join(coverage) + ")" if coverage else "TRUE"
-    return coverage_sql, rank_sql
+    rank_params = ", ".join(f"{p}::text" for p in [p_phrase, p_exact_term, p_exact, *word_params])
+    return rank_sql, f"num_nulls({rank_params}) = 0"
