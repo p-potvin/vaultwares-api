@@ -1,3 +1,8 @@
+import os
+
+# Before anything imports api.config, which reads it once. Test-only value.
+os.environ.setdefault("JWT_SECRET", "test-only-jwt-secret-not-used-anywhere")
+
 import pytest
 import importlib
 import sys

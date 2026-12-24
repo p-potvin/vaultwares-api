@@ -370,7 +370,7 @@ async def _build_and_cache_profile(
                   LEFT JOIN pornstars p ON p.id = vp.pornstar_id
                   LEFT JOIN video_categories vc ON vc.video_id = v.id
                   LEFT JOIN categories c ON c.id = vc.category_id
-                 WHERE v.disabled_at IS NULL AND v.is_onlyfans = false
+                 WHERE v.disabled_at IS NULL
                    AND (p.slug = ANY($1::text[]) OR c.slug = ANY($2::text[]))
                  ORDER BY v.views DESC NULLS LAST
                  LIMIT 120

@@ -12,6 +12,7 @@ import time
 from typing import Any
 from .db import get_pool
 from .settings_routes import resolve_pornstar_gender
+from .search_rank import KEYWORD_LATERAL, build_keyword_rank, keyword_fields_sql, keyword_parts, parse_query_dates
 
 
 async def is_admin_request(request: Request) -> bool:
@@ -163,7 +164,13 @@ STOP_WORDS = {
 }
 
 
-def build_video_filters(
+def build_video_filters(**kwargs) -> tuple[str, str, list]:
+    """Build taxonomy/related filters for list_videos (where, joins, params)."""
+    where_sql, joins, params, _rank = build_video_filters_ranked(**kwargs)
+    return where_sql, joins, params
+
+
+def build_video_filters_ranked(
     *,
     site: Site | None = None,
     q: str | None = None,
@@ -178,8 +185,14 @@ def build_video_filters(
     onlyfans: str | bool | None = "false",
     admin: bool = False,
     pornstar_gender: str | None = None,
-) -> tuple[str, str, list]:
-    """Build taxonomy/related filters for list_videos.
+    keyword_match: str = "all",
+) -> tuple[str, str, list, str | None]:
+    """Build taxonomy/related filters for list_videos, plus the keyword relevance
+    expression (None unless this is a public `q` search).
+
+    keyword_match: "all" requires every query word somewhere across title,
+    performers, studios and categories; "any" keeps the older any-word match
+    (callers use it as a fallback when "all" finds nothing).
 
     The helper is intentionally pure so frontend-facing filter contracts can be
     unit-tested without requiring Postgres.
@@ -227,6 +240,7 @@ def build_video_filters(
     joins: list[str] = []
     where = ["1=1"]
     params: list = []
+    rank_sql: str | None = None
 
     if is_onlyfans_filter is True:
         where.append("videos.is_onlyfans = true")
@@ -262,39 +276,57 @@ def build_video_filters(
 
             where.append("(" + " OR ".join(search_clauses) + ")")
         else:
-            words = [re.sub(r'[^a-zA-Z0-9]', '', w) for w in clean_q.split()]
-            words = [w for w in words if w.lower() not in STOP_WORDS and len(w) >= 3]
-            q_like = add_param(f"%{clean_q}%")
-
-            title_clauses = [f"v_q.title ILIKE {q_like}"]
-            if is_num:
-                title_clauses.append(f"v_q.id = {add_param(int(num_id))}")
-
-            if len(words) >= 2:
-                or_terms = " | ".join(words)
-                p_or_ts = add_param(or_terms)
-                title_clauses.append(f"to_tsvector('english', v_q.title) @@ to_tsquery('english', {p_or_ts})")
+            # Dates in the query become a release-date range ("beach 2021").
+            parsed = parse_query_dates(clean_q)
+            if parsed.date_from:
+                where.append(f"COALESCE(videos.uploaded_at, videos.created_at)::date >= {add_param(parsed.date_from)}")
+            if parsed.date_to:
+                where.append(f"COALESCE(videos.uploaded_at, videos.created_at)::date <= {add_param(parsed.date_to)}")
+            text_q = parsed.text
+            phrase, kw_words = keyword_parts(text_q)
+            if phrase:
+                # Candidate prefilter: any word in the title or any linked term
+                # name (cheap, index-friendly). Relevance and the all-words rule
+                # are applied on the lateral row below.
+                words = [w for w in kw_words if len(w) >= 2] or [phrase]
+                q_like = add_param(f"%{text_q}%")
+                title_clauses = [f"v_q.title ILIKE {q_like}"]
+                if is_num:
+                    title_clauses.append(f"v_q.id = {add_param(int(num_id))}")
                 word_patterns = [f"%{w}%" for w in words]
                 p_patterns = add_param(word_patterns)
+                title_clauses.append(f"v_q.title ILIKE ANY({p_patterns}::text[])")
+                # Stemmed title match too ("blondes" finds "Blonde").
+                title_clauses.append(
+                    f"to_tsvector('english', v_q.title) @@ to_tsquery('english', {add_param(' | '.join(words))})"
+                )
                 tax_match = f"ILIKE ANY({p_patterns}::text[])"
-            else:
-                q_ts = add_param(clean_q)
-                title_clauses.append(f"to_tsvector('english', v_q.title) @@ plainto_tsquery('english', {q_ts})")
-                tax_match = f"ILIKE {q_like}"
 
-            q_p_gender_fragment, q_p_gender_params = build_gender_clause(
-                pornstar_gender, "q_p.gender", len(params) + 1
-            )
-            params.extend(q_p_gender_params)
-            q_p_gender_clause = f" AND {q_p_gender_fragment}" if q_p_gender_fragment else ""
+                q_p_gender_fragment, q_p_gender_params = build_gender_clause(
+                    pornstar_gender, "q_p.gender", len(params) + 1
+                )
+                params.extend(q_p_gender_params)
+                q_p_gender_clause = f" AND {q_p_gender_fragment}" if q_p_gender_fragment else ""
 
-            union_sql = (
-                f"SELECT v_q.id AS video_id FROM videos v_q WHERE v_q.disabled_at IS NULL AND ({' OR '.join(title_clauses)}) "
-                f"UNION SELECT q_vp.video_id FROM video_pornstars q_vp JOIN pornstars q_p ON q_p.id = q_vp.pornstar_id WHERE q_p.name {tax_match} AND q_p.deleted_at IS NULL AND q_p.disabled = false AND q_p.undesirable = false{q_p_gender_clause} "
-                f"UNION SELECT q_vs.video_id FROM video_studios q_vs JOIN studios q_s ON q_s.id = q_vs.studio_id WHERE q_s.name {tax_match} AND q_s.deleted_at IS NULL AND q_s.disabled = false AND q_s.undesirable = false "
-                f"UNION SELECT q_vc.video_id FROM video_categories q_vc JOIN categories q_c ON q_c.id = q_vc.category_id WHERE q_c.name {tax_match} AND q_c.deleted_at IS NULL AND q_c.disabled = false AND q_c.undesirable = false"
-            )
-            where.append(f"videos.id IN ({union_sql})")
+                union_sql = (
+                    f"SELECT v_q.id AS video_id FROM videos v_q WHERE v_q.disabled_at IS NULL AND ({' OR '.join(title_clauses)}) "
+                    f"UNION SELECT q_vp.video_id FROM video_pornstars q_vp JOIN pornstars q_p ON q_p.id = q_vp.pornstar_id WHERE q_p.name {tax_match} AND q_p.deleted_at IS NULL AND q_p.disabled = false AND q_p.undesirable = false{q_p_gender_clause} "
+                    f"UNION SELECT q_vs.video_id FROM video_studios q_vs JOIN studios q_s ON q_s.id = q_vs.studio_id WHERE q_s.name {tax_match} AND q_s.deleted_at IS NULL AND q_s.disabled = false AND q_s.undesirable = false "
+                    f"UNION SELECT q_vc.video_id FROM video_categories q_vc JOIN categories q_c ON q_c.id = q_vc.category_id WHERE q_c.name {tax_match} AND q_c.deleted_at IS NULL AND q_c.disabled = false AND q_c.undesirable = false"
+                )
+                if keyword_match != "any" and not is_num:
+                    # All words across the four fields, checked only for the
+                    # candidates (inside the IN) — in the outer WHERE, Postgres
+                    # evaluated the lookups for every video in the table (6-7s).
+                    coverage_sql, _ = build_keyword_rank(phrase, kw_words or [phrase], add_param, alias="kc")
+                    where.append(
+                        f"videos.id IN (SELECT cand.video_id FROM ({union_sql}) cand "
+                        f"CROSS JOIN LATERAL {keyword_fields_sql('cand.video_id')} kc WHERE {coverage_sql})"
+                    )
+                else:
+                    where.append(f"videos.id IN ({union_sql})")
+                joins.append(KEYWORD_LATERAL)
+                _, rank_sql = build_keyword_rank(phrase, kw_words or [phrase], add_param)
     if pornstar:
         joins.extend(
             [
@@ -388,7 +420,21 @@ def build_video_filters(
         elif health == "untagged_studios":
             where.append("NOT EXISTS (SELECT 1 FROM video_studios vs JOIN studios s ON s.id = vs.studio_id WHERE vs.video_id = videos.id AND s.disabled = false)")
 
-    return " AND ".join(where), "\n        ".join(joins), params
+    return " AND ".join(where), "\n        ".join(joins), params, rank_sql
+
+
+async def _keyword_filters(conn, **kwargs) -> tuple[str, str, list, str | None]:
+    """build_video_filters_ranked with the all-words rule, falling back to
+    any-word matching when the strict form finds nothing (public `q` only)."""
+    built = build_video_filters_ranked(**kwargs)
+    if built[3] is None:
+        return built
+    found = await conn.fetchval(
+        f"SELECT EXISTS (SELECT 1 FROM videos {built[1]} WHERE {built[0]})", *built[2]
+    )
+    if found:
+        return built
+    return build_video_filters_ranked(**kwargs, keyword_match="any")
 
 
 @router.post("/batch/disable", response_model=BatchCountResponse)
@@ -1491,8 +1537,8 @@ async def list_videos(
     disabled: str | None = Query("false", description="Filter by disabled status. 'false'/'enabled' = enabled, 'true'/'disabled' = disabled, 'all'/'none' = all."),
     source: str | None = Query(None, description="Filter by video source."),
     health: str | None = Query(None, description="Filter by catalog health issue."),
-    onlyfans: str | None = Query("false", description="Filter by OnlyFans status: 'false' (default, excludes OnlyFans), 'true' (OnlyFans only), 'all' (both)."),
-    sort: str = Query("default", description="Sort order: 'default', 'title_asc', 'title_desc', 'views_desc', 'views_asc', 'duration_desc', 'duration_asc', 'date_desc', 'date_asc'"),
+    onlyfans: str | None = Query("all", description="Filter by subscription-feed status: 'all' (default, both), 'false' (excludes them; the front page uses this), 'true' (only them)."),
+    sort: str = Query("default", description="Sort order: 'default', 'title_asc', 'title_desc', 'views_desc', 'views_asc', 'duration_desc', 'duration_asc', 'date_desc', 'date_asc', 'released_desc', 'hot', 'trending'. With a public q, 'default' means relevance."),
     admin: bool = Query(False, description="Admin search mode: strictly matches video title and ID, skips multi-entity OR matching."),
 ) -> list[VideoListItem]:
     wants_admin = bool(admin)
@@ -1511,21 +1557,23 @@ async def list_videos(
     )
 
     pool = await get_pool()
-    where_sql, joins, params = build_video_filters(
-        site=site,
-        q=q,
-        pornstar=pornstar,
-        studio=studio,
-        category=category,
-        related_to=related_to,
-        exclude_slug=exclude_slug,
-        disabled=disabled,
-        source=source,
-        health=health,
-        onlyfans=onlyfans,
-        admin=admin,
-        pornstar_gender=effective_pornstar_gender,
-    )
+    async with pool.acquire() as conn:
+        where_sql, joins, params, rank_sql = await _keyword_filters(
+            conn,
+            site=site,
+            q=q,
+            pornstar=pornstar,
+            studio=studio,
+            category=category,
+            related_to=related_to,
+            exclude_slug=exclude_slug,
+            disabled=disabled,
+            source=source,
+            health=health,
+            onlyfans=onlyfans,
+            admin=admin,
+            pornstar_gender=effective_pornstar_gender,
+        )
     # Optional gender filter on the embedded pornstars_json subquery.
     gender_fragment, gender_params = build_gender_clause(
         effective_pornstar_gender, "a.gender", len(params) + 1
@@ -1550,6 +1598,26 @@ async def list_videos(
         sort_order = "videos.created_at DESC"
     elif sort == "date_asc":
         sort_order = "videos.created_at ASC"
+    elif sort == "released_desc":
+        sort_order = "COALESCE(videos.uploaded_at, videos.created_at) DESC, videos.id DESC"
+    elif sort == "hot":
+        # Plays on our sites this week, plus upstream views decayed by age.
+        sort_order = (
+            "(COALESCE(vplays.p7, 0) * 3 + log(COALESCE(videos.views, 0)::float8 + 1)"
+            " * exp(-LEAST(GREATEST(EXTRACT(EPOCH FROM (now() - COALESCE(videos.uploaded_at, videos.created_at)))::float8, 0) / 1209600.0, 50)))"
+            " DESC, videos.created_at DESC"
+        )
+    elif sort == "trending":
+        # Velocity: plays in the last 48h against the 48h before, with a floor so
+        # one play doesn't top the list; falls back to the hot score.
+        sort_order = (
+            "(CASE WHEN COALESCE(vplays.p48, 0) >= 2 THEN COALESCE(vplays.p48, 0)::float / (COALESCE(vplays.pp48, 0) + 1) ELSE 0 END) DESC,"
+            " (COALESCE(vplays.p7, 0) * 3 + log(COALESCE(videos.views, 0)::float8 + 1)"
+            " * exp(-LEAST(GREATEST(EXTRACT(EPOCH FROM (now() - COALESCE(videos.uploaded_at, videos.created_at)))::float8, 0) / 1209600.0, 50))) DESC,"
+            " videos.created_at DESC"
+        )
+    elif rank_sql is not None:  # default sort of a public search: relevance
+        sort_order = f"{rank_sql} DESC, videos.views DESC NULLS LAST, videos.id DESC"
     else:  # default
         sort_order = "videos.created_at DESC"
         
@@ -1557,6 +1625,18 @@ async def list_videos(
     allow_disabled_tax = (disabled in ("all", "none", "true", "1", "disabled"))
     tax_pornstar_disabled = "" if allow_disabled_tax else " AND a.disabled = false"
     tax_studio_disabled = "" if allow_disabled_tax else " AND s.disabled = false"
+
+    plays_join = ""
+    if sort in ("hot", "trending"):
+        plays_join = """LEFT JOIN (
+            SELECT video_id,
+                   COUNT(*) AS p7,
+                   COUNT(*) FILTER (WHERE created_at > now() - interval '48 hours') AS p48,
+                   COUNT(*) FILTER (WHERE created_at <= now() - interval '48 hours' AND created_at > now() - interval '96 hours') AS pp48
+              FROM video_plays
+             WHERE created_at > now() - interval '7 days'
+             GROUP BY video_id
+        ) vplays ON vplays.video_id = videos.id"""
 
     limit_param = f"${len(params) + 1}"
     offset_param = f"${len(params) + 2}"
@@ -1597,6 +1677,7 @@ async def list_videos(
                ) as studios_json
         FROM videos
         LEFT JOIN onlyfans_media ON onlyfans_media.video_id = videos.id
+        {plays_join}
         {joins}
         WHERE {where_sql}
         ORDER BY {sort_order}
@@ -1680,7 +1761,7 @@ async def count_videos(
     disabled: str | None = Query("false", description="Filter by disabled status. 'false'/'enabled' = enabled, 'true'/'disabled' = disabled, 'all'/'none' = all."),
     source: str | None = Query(None, description="Filter by video source."),
     health: str | None = Query(None, description="Filter by catalog health issue."),
-    onlyfans: str | None = Query("false", description="Filter by OnlyFans status: 'false' (default, excludes OnlyFans), 'true' (OnlyFans only), 'all' (both)."),
+    onlyfans: str | None = Query("all", description="Filter by subscription-feed status: 'all' (default, both), 'false' (excludes them; the front page uses this), 'true' (only them)."),
     pornstar_gender: str | None = Query(None, description="Gender filter applied to public search pornstar matching."),
     admin: bool = Query(False, description="Admin search mode: strictly matches video title and ID."),
 ) -> dict:
@@ -1700,19 +1781,21 @@ async def count_videos(
     )
 
     pool = await get_pool()
-    where_sql, joins, params = build_video_filters(
-        site=site,
-        q=q,
-        pornstar=pornstar,
-        studio=studio,
-        category=category,
-        disabled=disabled,
-        source=source,
-        health=health,
-        onlyfans=onlyfans,
-        admin=admin,
-        pornstar_gender=effective_pornstar_gender,
-    )
+    async with pool.acquire() as conn:
+        where_sql, joins, params, _rank = await _keyword_filters(
+            conn,
+            site=site,
+            q=q,
+            pornstar=pornstar,
+            studio=studio,
+            category=category,
+            disabled=disabled,
+            source=source,
+            health=health,
+            onlyfans=onlyfans,
+            admin=admin,
+            pornstar_gender=effective_pornstar_gender,
+        )
     count_expr = "COUNT(DISTINCT videos.id)" if joins else "COUNT(*)"
     sql = f"""
         SELECT {count_expr} AS total

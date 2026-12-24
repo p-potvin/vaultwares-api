@@ -180,15 +180,18 @@ async def set_cursor(payload: CursorUpdateRequest) -> dict:
 
 @router.post("/run", response_model=FetchRunHandle)
 async def run_fetcher(req: FetchRunRequest, bg: BackgroundTasks) -> FetchRunHandle:
+    # Runs started by hand always begin at the page asked for, or page 1 — never
+    # at the saved back-catalog cursor — and leave that cursor untouched.
     state, started_at = await _create_fetch_run_state(
         site=req.site,
         source=req.source,
         pages=req.pages,
-        start_page=getattr(req, "start_page", None),
+        start_page=getattr(req, "start_page", None) or 1,
         term_type=req.term_type,
         term_name=req.term_name,
         term_slug=req.term_slug,
         fetch_all=req.fetch_all,
+        advance_cursor=False,
     )
 
     # Spawn the subprocess in the background.
@@ -1208,6 +1211,17 @@ async def _persist_videos(site: str, videos: list[dict]) -> tuple[int, int]:
             except Exception:
                 # Term attachment failure shouldn't roll back the video.
                 pass
+
+            # Followers of this video's pornstars/studios hear about new videos.
+            if is_newly_inserted and not is_video_disabled and not bool(row.get("is_disabled")):
+                try:
+                    from .follows import notify_followers
+
+                    await notify_followers(conn, video_id)
+                except Exception:
+                    import logging
+
+                    logging.getLogger(__name__).warning("promking: follow notifications failed for video %s", video_id, exc_info=True)
 
             # Persist raw TPDB scene linked to this video
             scene = v.get("_scene")

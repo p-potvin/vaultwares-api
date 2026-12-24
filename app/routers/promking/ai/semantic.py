@@ -12,7 +12,8 @@ from .._models import Site
 from ..db import get_pool
 from ..search import suggest as suggest_searches
 from ..settings_routes import resolve_pornstar_gender
-from ..videos import build_video_filters
+from ..videos import _keyword_filters
+from ..search_rank import parse_query_dates
 from . import raggae_client
 from .docs import ALL_SITES, build_video_doc, is_described
 from ..predicted_tags import PREDICTED_NAMES_SQL, ensure_schema as ensure_predicted_schema
@@ -67,16 +68,19 @@ async def _lexical_search_ids(
     limit: int = 120,
 ) -> list[int]:
     effective_gender = await resolve_pornstar_gender(site)
-    where_sql, joins, params = build_video_filters(
-        site=site,
-        q=q,
-        pornstar=pornstar,
-        studio=studio,
-        category=category,
-        disabled="false",
-        onlyfans="false",
-        pornstar_gender=effective_gender,
-    )
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        where_sql, joins, params, rank_sql = await _keyword_filters(
+            conn,
+            site=site,
+            q=q,
+            pornstar=pornstar,
+            studio=studio,
+            category=category,
+            disabled="false",
+            onlyfans="all",
+            pornstar_gender=effective_gender,
+        )
     extra_clauses: list[str] = []
     if duration_min is not None:
         params.append(duration_min)
@@ -93,10 +97,9 @@ async def _lexical_search_ids(
           FROM videos
           {joins}
          WHERE {where_sql}
-         ORDER BY videos.views DESC NULLS LAST, videos.created_at DESC
+         ORDER BY {(rank_sql + ' DESC, ') if rank_sql else ''}videos.views DESC NULLS LAST, videos.created_at DESC
          LIMIT ${len(params)}
     """
-    pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(sql, *params)
     return [int(r["id"]) for r in rows]
@@ -120,11 +123,15 @@ async def ai_search(
     clean_q = q.strip()
     effective_mode = mode
     degraded = False
+    # A date in the query ("beach 2021") filters by release date; the vector
+    # search gets the text without it (the lexical side parses it itself).
+    parsed = parse_query_dates(clean_q)
+    semantic_q = parsed.text or clean_q
 
     async def _run_semantic() -> list[dict[str, Any]]:
         status_code, data = await raggae_client.post_json(
             "/v1/promking/search",
-            {"q": clean_q, "k": 150, "site": site, "rerank": rerank},
+            {"q": semantic_q, "k": 150, "site": site, "rerank": rerank},
             timeout=12.0,
         )
         if status_code != 200 or not isinstance(data, dict):
@@ -177,6 +184,12 @@ async def ai_search(
     if duration_max is not None:
         extra_params.append(duration_max)
         extra_where.append(f"videos.duration_seconds <= ${len(extra_params) + 1}")
+    if parsed.date_from:
+        extra_params.append(parsed.date_from)
+        extra_where.append(f"COALESCE(videos.uploaded_at, videos.created_at)::date >= ${len(extra_params) + 1}")
+    if parsed.date_to:
+        extra_params.append(parsed.date_to)
+        extra_where.append(f"COALESCE(videos.uploaded_at, videos.created_at)::date <= ${len(extra_params) + 1}")
     if studio:
         extra_params.append(studio)
         extra_where.append(
@@ -223,6 +236,11 @@ async def ai_search(
         "degraded": degraded,
         "total": total,
         "items": page_items,
+        "parsed": {
+            "date_from": parsed.date_from.isoformat() if parsed.date_from else None,
+            "date_to": parsed.date_to.isoformat() if parsed.date_to else None,
+            "date_label": parsed.date_label,
+        },
     }
 
 
@@ -357,7 +375,6 @@ async def ai_export_docs(
               FROM videos v
              WHERE v.id > $1
                AND v.disabled_at IS NULL
-               AND v.is_onlyfans = false
                {where_extra}
              ORDER BY v.id ASC
              LIMIT $2

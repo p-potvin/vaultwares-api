@@ -27,6 +27,9 @@ opencv-python>=4.8.0
 
 # ---- API & docs ----
 fastapi
+# FastAPI calls get_logger() in a way 1.46 no longer accepts: every request fails
+# with a TypeError. Lift the cap once FastAPI supports it.
+opentelemetry-api>=1.44.0,<1.46
 uvicorn[standard]
 psutil>=5.9.0          # memory_info() in DeviceManager
 tortoise-orm<1.0          # 1.x made _inited context-scoped which breaks FastAPI startup-event init

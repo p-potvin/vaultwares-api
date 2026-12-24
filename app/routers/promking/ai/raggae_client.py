@@ -100,3 +100,18 @@ async def post_bytes(
         timeout=timeout,
         trip_on_timeout=False,
     )
+
+
+async def get_raw(path: str, params: Optional[dict[str, Any]] = None, timeout: float = 10.0) -> tuple[int, bytes, str]:
+    """GET returning the body bytes and content type (pictures). Does not trip the breaker on 4xx."""
+    if is_circuit_open():
+        raise RaggaeOfflineError("vault-raggae circuit breaker is open")
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(f"{CATALOG_BASE}{path}", params=params, headers={"X-VW-Project": "promking"})
+    except (httpx.ConnectError, httpx.NetworkError, OSError) as exc:
+        _trip_circuit()
+        raise RaggaeOfflineError(str(exc)) from exc
+    except httpx.TimeoutException as exc:
+        raise RaggaeOfflineError(str(exc)) from exc
+    return resp.status_code, resp.content, resp.headers.get("content-type", "application/octet-stream")

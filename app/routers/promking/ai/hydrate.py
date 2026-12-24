@@ -23,7 +23,7 @@ async def hydrate_videos_by_ids(
     video_ids: list[int],
     *,
     site: str | None = None,
-    onlyfans: str = "false",
+    onlyfans: str = "all",
     extra_where: list[str] | None = None,
     extra_params: list[Any] | None = None,
 ) -> dict[int, dict[str, Any]]:

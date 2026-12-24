@@ -5,10 +5,10 @@ from __future__ import annotations
 import ipaddress
 import re
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from .._models import Site
@@ -143,7 +143,7 @@ async def _resolve_pornstars(
                      SELECT COUNT(*)::int
                      FROM video_pornstars vp
                      JOIN videos v ON v.id = vp.video_id
-                     WHERE vp.pornstar_id = p.id AND v.disabled_at IS NULL AND v.is_onlyfans = false
+                     WHERE vp.pornstar_id = p.id AND v.disabled_at IS NULL
                    ) AS video_count
               FROM pornstars p
              WHERE p.deleted_at IS NULL
@@ -180,7 +180,6 @@ async def _resolve_pornstars(
                   JOIN videos v ON v.id = vp.video_id
                  WHERE vp.pornstar_id = ANY($1::int[])
                    AND v.disabled_at IS NULL
-                   AND v.is_onlyfans = false
                  ORDER BY v.views DESC NULLS LAST, v.created_at DESC
                 """,
                 matched_ids,
@@ -228,7 +227,8 @@ async def faces_who(
             cast_names = [str(r["name"]) for r in c_rows if r["name"]]
             credited_ids = {int(r["id"]) for r in c_rows}
 
-    params: dict[str, Any] = {"gallery": "gallery", "k": k}
+    gallery_key = "gallery"
+    params: dict[str, Any] = {"gallery": gallery_key, "k": k}
     if cast_names:
         params["cast"] = ",".join(cast_names)
 
@@ -267,9 +267,16 @@ async def faces_who(
             return None
         p_info = resolved.get(_norm_key(hit.get("name"))) or resolved.get(_norm_key(hit.get("identity")))
         p_id = p_info["id"] if p_info else None
+        identity = hit.get("identity")
         return {
-            "identity": hit.get("identity"),
-            "name": (p_info["name"] if p_info else hit.get("name")) or hit.get("identity"),
+            "identity": identity,
+            # The gallery's own face crop, for matches with no pornstar picture (A-24).
+            "identity_thumb_url": (
+                f"/api/promking/ai/faces/identity-thumb?gallery={quote(str(gallery_key), safe='')}&identity={quote(str(identity), safe='')}"
+                if identity
+                else None
+            ),
+            "name": (p_info["name"] if p_info else hit.get("name")) or identity,
             "score": hit.get("score"),
             "threshold": hit.get("threshold"),
             "match": bool(hit.get("match")),
@@ -310,6 +317,24 @@ async def faces_who(
 class LinkCastRequest(BaseModel):
     video_id: int
     pornstar_id: int
+
+
+@router.get("/identity-thumb")
+async def faces_identity_thumb(
+    identity: str = Query(..., min_length=1, max_length=200),
+    gallery: str = Query("gallery", pattern="^(gallery|celebrities)$"),
+    _ip: str = Depends(require_tailnet),
+):
+    """Proxy for vault-raggae's identity face crop (tailnet-only, like the rest of /ai)."""
+    try:
+        status_code, body, ctype = await raggae_client.get_raw(
+            "/v1/faces/identity-thumb", params={"gallery": gallery, "identity": identity}
+        )
+    except raggae_client.RaggaeOfflineError:
+        raise HTTPException(status_code=503, detail="face gallery offline")
+    if status_code != 200 or not ctype.startswith("image/"):
+        raise HTTPException(status_code=404 if status_code in (400, 404) else 502, detail="no thumbnail")
+    return Response(content=body, media_type=ctype, headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.post("/link-cast")

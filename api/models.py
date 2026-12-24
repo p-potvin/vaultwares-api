@@ -174,6 +174,9 @@ class PqcHandshakeResponse(BaseModel):
 class MeResponse(BaseModel):
     username: str
     is_admin: bool = False
+    # Sliding session: a fresh token once the presented one is past half its life.
+    token: Optional[str] = None
+    expires_in: Optional[int] = None
 
 class ApiKeyCreateRequest(BaseModel):
     name: Optional[str] = None
