@@ -20,6 +20,7 @@ Not checked: this file was created from a cloud session that can't reach the PC.
 ## In flight
 
 - Dependabot PR #104 (filelock bump), open.
+- Thu, 24 Dec 2026: PR #117, term counts leave out videos the sites hide; waits for michael.
 
 ## Next actions
 

@@ -22,6 +22,7 @@ from .db import get_pool
 from .follows import ensure_follows_schema, move_follows
 from .settings_routes import resolve_pornstar_gender
 from .taxonomy.fuzzy_queue import compute_fuzzy_replace_queue
+from .visibility import countable_video_sql
 from ._models import (
     BatchTaxonomyDeleteRequest,
     BatchTaxonomyDeleteResponse,
@@ -332,6 +333,12 @@ async def list_terms(
             if clauses:
                 extra_where.append("(" + " OR ".join(clauses) + ")")
 
+    # Counts (and the sorts that use them) follow what the sites list, except in
+    # admin views that include disabled terms.
+    public_counts = not include_disabled and (
+        disabled is None or str(disabled).strip().lower() in ("false", "0", "enabled")
+    )
+
     # Determine sorting order
     if sort == "default":
         sort_order = f"{table}.name ASC"
@@ -397,7 +404,7 @@ async def list_terms(
                 SELECT {select_cols}, COUNT(DISTINCT videos.id)::int AS video_count
                 FROM {table}
                 LEFT JOIN {join_table} ON {join_table}.{term_column} = {table}.id
-                LEFT JOIN videos ON videos.id = {join_table}.video_id AND videos.disabled_at IS NULL
+                LEFT JOIN videos ON videos.id = {join_table}.video_id AND {countable_video_sql('videos', public_counts)}
                 WHERE {table}.deleted_at IS NULL
                 {''.join(f' AND {clause}' for clause in extra_where)}
                 GROUP BY {group_cols}
@@ -449,7 +456,7 @@ async def list_terms(
                 SELECT {select_cols}, COUNT(DISTINCT videos.id)::int AS video_count
                 FROM {table}
                 LEFT JOIN {join_table} ON {join_table}.{term_column} = {table}.id
-                LEFT JOIN videos ON videos.id = {join_table}.video_id AND videos.disabled_at IS NULL
+                LEFT JOIN videos ON videos.id = {join_table}.video_id AND {countable_video_sql('videos', public_counts)}
                 WHERE {table}.deleted_at IS NULL
                 {''.join(f' AND {clause}' for clause in extra_where)}
                 GROUP BY {group_cols}
@@ -470,7 +477,7 @@ async def list_terms(
                        COALESCE((
                            SELECT COUNT(DISTINCT j.video_id)
                            FROM {join_table} j
-                           JOIN videos v ON v.id = j.video_id AND v.disabled_at IS NULL
+                           JOIN videos v ON v.id = j.video_id AND {countable_video_sql('v', public_counts)}
                            WHERE j.{term_column} = page.id
                        ), 0)::int AS video_count
                 FROM page
@@ -510,7 +517,7 @@ async def get_term_by_slug(
         if row is not None:
             video_count = int(
                 await conn.fetchval(
-                    f"SELECT COUNT(DISTINCT j.video_id) FROM {config.join_table} j JOIN videos v ON v.id = j.video_id AND v.disabled_at IS NULL WHERE j.{config.term_column} = $1",
+                    f"SELECT COUNT(DISTINCT j.video_id) FROM {config.join_table} j JOIN videos v ON v.id = j.video_id AND {countable_video_sql('v', not row['disabled'])} WHERE j.{config.term_column} = $1",
                     row["id"],
                 )
                 or 0
@@ -584,7 +591,7 @@ async def get_similar_terms(
         gender_col = "x.gender::text AS gender," if config.has_gender else "NULL::text AS gender,"
         live_count = (
             f"(SELECT COUNT(DISTINCT j.video_id) FROM {config.join_table} j "
-            f"JOIN videos v ON v.id = j.video_id AND v.disabled_at IS NULL "
+            f"JOIN videos v ON v.id = j.video_id AND {countable_video_sql('v')} "
             f"WHERE j.{config.term_column} = x.id)"
         )
         rows = await conn.fetch(
