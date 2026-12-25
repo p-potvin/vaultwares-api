@@ -139,7 +139,11 @@ class TaxonomyClassifier:
         db_pornstars: Optional[Set[str]] = None,
         db_studios: Optional[Set[str]] = None,
         db_categories: Optional[Set[str]] = None,
+        shared_name_words: Optional[Set[str]] = None,
     ):
+        # Words that are part of another performer's name ("rose"). Known only when the caller looked them up:
+        # without it a single-word tag is never read as a performer.
+        self.shared_name_words = None if shared_name_words is None else {w.lower() for w in shared_name_words}
         valid_pornstars = {p for p in (db_pornstars or set()) if is_valid_pornstar_name(p)}
         # Case-insensitive normalized sets from DB
         self.db_pornstars: Set[str] = {p.lower() for p in valid_pornstars}
@@ -188,10 +192,21 @@ class TaxonomyClassifier:
             return self.category_display[norm]
         return raw_name.strip().title()
 
+    def is_performer_handle(self, norm: str, title: str = "") -> bool:
+        """A single-word tag that can only be one known performer: a handle, not a first name or a plain word."""
+        if self.shared_name_words is None or norm not in self.db_pornstars or norm in self.shared_name_words:
+            return False
+        if len(norm) < 6 or norm in _PORNSTAR_STOPWORDS or norm in _EXTRA_SINGLE_WORD_STOPWORDS:
+            return False
+        in_title = re.search(rf"(?<![a-z0-9]){re.escape(norm)}(?![a-z0-9])", title.lower()) is not None
+        return in_title or len(norm) >= 8 or any(ch.isdigit() for ch in norm)
+
     def classify_term(
         self,
         name: str,
         hint: Optional[str] = None,
+        allow_new_categories: bool = True,
+        title: str = "",
     ) -> Tuple[TermKind, str]:
         """Classify a single term into Category, Studio, or Pornstar.
 
@@ -216,7 +231,9 @@ class TaxonomyClassifier:
         # even if the tube card marked it as a studio (e.g. Angela White, Manuel Ferrara).
         # Never promote a single-word generic category/tag token (e.g. from /tags/ word lists)
         # into a performer unless it is multi-word or came from an explicit performer/studio field.
-        if norm in self.db_pornstars and (hint != "category" or " " in norm):
+        if norm in self.db_pornstars and (
+            hint != "category" or " " in norm or self.is_performer_handle(norm, title)
+        ):
             return TermKind.PORNSTAR, self.pornstar_display[norm]
 
         # 3. KNOWN STUDIO CHECK:
@@ -233,6 +250,8 @@ class TaxonomyClassifier:
         if hint == "studio":
             return TermKind.STUDIO, clean_name
         if hint == "category":
+            if not allow_new_categories:
+                return TermKind.UNKNOWN, clean_name
             return TermKind.CATEGORY, self.get_canonical_category(clean_name)
 
         # If unknown and looks like a person's name (2-3 words, capitalized, no punctuation/digits)
@@ -248,12 +267,16 @@ class TaxonomyClassifier:
         categories: list[str],
         pornstars: list[str],
         studios: list[str],
+        allow_new_categories: bool = True,
     ) -> Tuple[list[str], list[str], list[str]]:
         """Sort and deduplicate all incoming raw terms into proper taxonomy buckets.
 
         Ensures category terms never leak into studios or performers, reclaims
         performers misfiled as studios, and falls back to title category mining
         if categories are empty.
+
+        With `allow_new_categories=False` a tag only becomes a category when that category is already known:
+        some sources turn every title word, number and performer name into a tag.
         """
         out_categories: list[str] = []
         out_pornstars: list[str] = []
@@ -283,7 +306,9 @@ class TaxonomyClassifier:
 
         # Process categories
         for raw in categories:
-            kind, val = self.classify_term(raw, hint="category")
+            kind, val = self.classify_term(
+                raw, hint="category", allow_new_categories=allow_new_categories, title=title
+            )
             if kind == TermKind.CATEGORY:
                 add_category(val)
             elif kind == TermKind.PORNSTAR:

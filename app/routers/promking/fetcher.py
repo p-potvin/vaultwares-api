@@ -527,11 +527,30 @@ async def _fetch_local_term_matches(conn, table: str, names: list[str]) -> dict[
     return {str(r["source_key"]): {"name": str(r["canonical_name"]), "disabled": bool(r["disabled"])} for r in rows}
 
 
+async def _fetch_shared_name_words(conn, names: list[str]) -> set[str]:
+    """The single-word names that are also part of another performer's longer name ("rose")."""
+    words = sorted({key for key in (_name_key(name) for name in names) if key and " " not in key})
+    if not words:
+        return set()
+    rows = await conn.fetch(
+        """
+        SELECT DISTINCT part
+          FROM pornstars, unnest(string_to_array(lower(name), ' ')) AS part
+         WHERE deleted_at IS NULL
+           AND position(' ' in btrim(name)) > 0
+           AND part = ANY($1::text[])
+        """,
+        words,
+    )
+    return {str(r["part"]) for r in rows}
+
+
 async def _validate_video_terms(
     v: dict,
     pornstar_matches: dict[str, dict],
     studio_matches: dict[str, dict],
     category_matches: dict[str, dict],
+    shared_name_words: set[str] | None = None,
 ) -> None:
     raw_pornstars = [str(n).strip() for n in (v.get("pornstars") or []) if str(n).strip()]
     raw_studios = [str(n).strip() for n in (v.get("studios") or []) if str(n).strip()]
@@ -542,12 +561,16 @@ async def _validate_video_terms(
         db_pornstars=set(pornstar_matches.keys()),
         db_studios=set(studio_matches.keys()),
         db_categories=set(category_matches.keys()),
+        shared_name_words=shared_name_words,
     )
     classified_cats, classified_porn, classified_studios = classifier.classify_video_tags(
         title=v.get("title", ""),
         categories=raw_categories,
         pornstars=raw_pornstars,
         studios=raw_studios,
+        # A source's tags never create a category (operator, Fri 25 Dec 2026): they filled the list with performer
+        # names and single title words. New categories come from the scene catalog or the admin.
+        allow_new_categories=False,
     )
 
     # Every imported video is matched to the scene catalog (operator, Fri 04 Dec 2026: "the fetcher is supposed to do
@@ -1064,24 +1087,28 @@ async def _persist_videos(site: str, videos: list[dict]) -> tuple[int, int]:
     skipped_bad = 0
     duplicate_scenes = 0
     async with pool.acquire() as conn:
-        validation_inputs: list[tuple[dict[str, dict], dict[str, dict], dict[str, dict]]] = []
+        validation_inputs: list[tuple[dict[str, dict], dict[str, dict], dict[str, dict], set[str]]] = []
+        # One lookup for the whole batch: it reads every performer name.
+        shared_name_words = await _fetch_shared_name_words(
+            conn, [name for v in videos for name in (v.get("categories") or [])]
+        )
         for v in videos:
             all_names = list(set((v.get("pornstars") or []) + (v.get("studios") or []) + (v.get("categories") or [])))
             pornstar_matches = await _fetch_local_term_matches(conn, "pornstars", all_names)
             studio_matches = await _fetch_local_term_matches(conn, "studios", all_names)
             category_matches = await _fetch_local_term_matches(conn, "categories", all_names)
-            validation_inputs.append((pornstar_matches, studio_matches, category_matches))
+            validation_inputs.append((pornstar_matches, studio_matches, category_matches, shared_name_words))
 
     tpdb_sem = asyncio.Semaphore(8)
 
-    async def _validate_with_limit(v: dict, pornstar_matches: dict[str, dict], studio_matches: dict[str, dict], category_matches: dict[str, dict]) -> None:
+    async def _validate_with_limit(v: dict, matches: tuple) -> None:
         async with tpdb_sem:
-            await _validate_video_terms(v, pornstar_matches, studio_matches, category_matches)
+            await _validate_video_terms(v, *matches)
 
     await asyncio.gather(
         *(
-            _validate_with_limit(v, actor_matches, studio_matches, category_matches)
-            for v, (actor_matches, studio_matches, category_matches) in zip(videos, validation_inputs)
+            _validate_with_limit(v, matches)
+            for v, matches in zip(videos, validation_inputs)
         )
     )
 
