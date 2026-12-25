@@ -146,6 +146,7 @@ async def test_persist_videos_links_existing_on_slug_conflict_without_hash():
 
     with patch("app.routers.promking.fetcher.get_pool", return_value=mock_pool), \
          patch("app.routers.promking.fetcher._fetch_local_term_matches", return_value={}), \
+         patch("app.routers.promking.fetcher._fetch_shared_name_words", return_value=set()), \
          patch("app.routers.promking.fetcher._validate_video_terms", return_value=None), \
          patch("app.routers.promking.fetcher._attach_terms", return_value=None):
         added, disabled = await _persist_videos("sexyprn", [video])

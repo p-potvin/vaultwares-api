@@ -87,3 +87,54 @@ def test_classifier_does_not_promote_single_word_category_tags_or_split_fragment
         studios=[],
     )
     assert stars2 == []
+
+
+def _import_classifier(**kwargs):
+    return TaxonomyClassifier(
+        db_studios={"Example Studio"},
+        db_pornstars={"Jane Doe", "Amber", "janedoeofficial", "holidays"},
+        db_categories={"Kitchen", "Holidays"},
+        shared_name_words={"amber"},
+        **kwargs,
+    )
+
+
+def test_source_tags_never_create_a_category():
+    cats, stars, _ = _import_classifier().classify_video_tags(
+        title="Jane Doe 15 waiting in the kitchen",
+        categories=["Solo", "Big Tits", "Kitchen", "15", "Waiting", "I Have", "Unknown Person", "Amber"],
+        pornstars=[],
+        studios=[],
+        allow_new_categories=False,
+    )
+    # known ones stay; numbers, title words, unknown names and an ambiguous first name do not
+    assert cats == ["Solo", "Big Tits", "Kitchen"]
+    assert stars == []
+
+
+def test_performer_tags_go_to_the_performers():
+    cats, stars, _ = _import_classifier().classify_video_tags(
+        title="Waiting for you",
+        categories=["Solo", "Jane Doe", "JaneDoeOfficial", "Holidays"],
+        pornstars=[],
+        studios=[],
+        allow_new_categories=False,
+    )
+    # a real category wins over a performer with the same name
+    assert cats == ["Solo", "Holidays"]
+    assert [s.lower() for s in stars] == ["jane doe", "janedoeofficial"]
+
+
+def test_single_word_tag_is_only_a_performer_when_it_is_one_handle():
+    clf = _import_classifier()
+    assert clf.is_performer_handle("janedoeofficial")
+    assert not clf.is_performer_handle("amber", title="amber at home")
+    # the caller did not look up shared names: never promote
+    assert not TaxonomyClassifier(db_pornstars={"janedoeofficial"}).is_performer_handle("janedoeofficial")
+
+
+def test_new_categories_stay_possible_for_the_scene_catalog():
+    cats, _, _ = _import_classifier().classify_video_tags(
+        title="", categories=["Balcony View"], pornstars=[], studios=[]
+    )
+    assert cats == ["Balcony View"]
