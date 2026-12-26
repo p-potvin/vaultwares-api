@@ -14,11 +14,21 @@ from app.routers.telemetry.input import _check_ingest_auth
 router = APIRouter(prefix="/monitor/timeline", tags=["monitor"])
 
 MAX_BYTES = 20 * 1024 * 1024
-_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def _root() -> Path:
     return Path(os.environ.get("VW_TIMELINE_ROOT", "/var/lib/vaultwares-api/timeline"))
+
+
+def _spool_file(day: str) -> Path:
+    if not _DAY.fullmatch(day):
+        raise HTTPException(status_code=400, detail="a day must look like 2026-12-26")
+    folder = os.path.normpath(os.path.join(str(_root()), "spools"))
+    path = os.path.normpath(os.path.join(folder, f"{day}.json"))
+    if not path.startswith(folder + os.sep):
+        raise HTTPException(status_code=400, detail="invalid day")
+    return Path(path)
 
 
 def _write(path: Path, payload: Any) -> None:
@@ -40,13 +50,13 @@ async def store_timeline(request: Request) -> Dict[str, Any]:
     if not isinstance(payload, dict) or not payload.get("days"):
         raise HTTPException(status_code=400, detail="a timeline needs its days")
     spools = payload.pop("spoolDetailsByDate", None) or {}
-    if not isinstance(spools, dict) or not all(_DAY.fullmatch(day) for day in spools):
+    if not isinstance(spools, dict):
         raise HTTPException(status_code=400, detail="spools must be listed by day")
+    files = {_spool_file(day): minutes for day, minutes in spools.items()}
 
-    folder = _root() / "spools"
-    folder.mkdir(parents=True, exist_ok=True)
-    for day, minutes in spools.items():
-        _write(folder / f"{day}.json", minutes)
+    (_root() / "spools").mkdir(parents=True, exist_ok=True)
+    for path, minutes in files.items():
+        _write(path, minutes)
     _write(_root() / "timeline.json", payload)
     return {"status": "stored", "days": len(payload["days"]), "spool_days": len(spools)}
 
@@ -63,9 +73,7 @@ async def read_timeline() -> FileResponse:
 @router.get("/spools/{day}")
 async def read_spools(day: str) -> Any:
     """One day's minute by minute records; an empty list when nothing was recorded."""
-    if not _DAY.fullmatch(day):
-        raise HTTPException(status_code=400, detail="day must look like 2026-12-26")
-    path = _root() / "spools" / f"{day}.json"
+    path = _spool_file(day)
     if not path.is_file():
         return []
     return FileResponse(path, media_type="application/json", headers={"Cache-Control": "no-cache"})
