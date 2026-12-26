@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from app.routers.monitor.commit_stats import CommitRow, outlier_rows, summarize_commits
+
 from .db import get_pool
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -270,7 +272,41 @@ async def search_agent_ledger_events(
     return {"query": q, "count": len(items), "has_more": len(items) == safe_limit, "items": items}
 
 
-async def get_agent_work_impact() -> Dict[str, Any]:
+async def _commit_summary() -> Dict[str, Any]:
+    rows = [
+        CommitRow(project or "", sha, date.strftime("%Y-%m-%d"), *(number or 0 for number in numbers))
+        for project, sha, date, *numbers in await ProjectCommit.all()
+        .order_by("-date")
+        .limit(50000)
+        .values_list(
+            "project_id",
+            "hash",
+            "date",
+            "raw_insertions",
+            "raw_deletions",
+            "files_changed",
+            "clean_insertions",
+            "clean_deletions",
+        )
+    ]
+    big = {row.sha: row for row in outlier_rows(rows)}
+    texts = await ProjectCommit.filter(hash__in=list(big)).values_list("hash", "message", "author") if big else []
+    outliers = [
+        {
+            "sha": sha[:7],
+            "project": big[sha].project,
+            "cleanChurnLines": big[sha].clean_lines,
+            "day": big[sha].day,
+            "message": message,
+            "author": author,
+        }
+        for sha, message, author in texts
+    ]
+    return summarize_commits(rows, outliers)
+
+
+async def get_agent_work_impact(summary: bool = False) -> Dict[str, Any]:
+    """`summary`: the commit figures instead of every commit, and no project notes. A few KB instead of 5 MB."""
     if os.environ.get("VW_TELEMETRY_AUTO_SCHEMA", "1") == "1":
         await ensure_agent_ledger_schema()
     pool = await get_pool()
@@ -380,8 +416,17 @@ async def get_agent_work_impact() -> Dict[str, Any]:
     total_events = len(rows)
 
     commit_samples = []
+    commit_summary: Dict[str, Any] = {}
+    if summary:
+        for project_row in project_series:
+            del project_row["recent"]
+        try:
+            commit_summary = await _commit_summary()
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).error(f"Failed to summarize commits: {e}")
     try:
-        commits = await ProjectCommit.all().prefetch_related("project").order_by("-date").limit(50000)
+        commits = [] if summary else await ProjectCommit.all().prefetch_related("project").order_by("-date").limit(50000)
         for c in commits:
             commit_samples.append({
                 "project": c.project_id,
@@ -408,7 +453,7 @@ async def get_agent_work_impact() -> Dict[str, Any]:
         },
         "totals": {"events": total_events, "activeDays": len(days), "projects": len(projects)},
         "series": {"days": day_series, "months": month_series, "kinds": kind_series, "projects": project_series},
-        "commitSamples": commit_samples,
+        **({"commits": commit_summary} if summary else {"commitSamples": commit_samples}),
         "hourSeries": hour_series,
         "dowSeries": dow_series,
         "agentData": {

@@ -70,7 +70,7 @@ def test_monitor_overview_normalizes_health_agent_and_kiwi(monkeypatch, tmp_path
     from app.routers import monitor
     from app.routers.telemetry import agent_ledger_db
 
-    async def fake_changes(limit=500):
+    async def fake_changes(limit=500, offset=0):
         return {
             "events": [
                 {
@@ -122,7 +122,7 @@ def test_monitor_exposes_agent_db_data_through_api(monkeypatch, tmp_path):
     client, _, agent_root = _client(monkeypatch, tmp_path)
     from app.routers.telemetry import agent_ledger_db
 
-    async def fake_changes(limit=500):
+    async def fake_changes(limit=500, offset=0):
         return {"source": "vaultwares-api", "events": [{"project": "agent-ledger", "kind": "code-change"}]}
 
     async def fake_work_impact():

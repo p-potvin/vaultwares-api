@@ -933,6 +933,13 @@ async def work_impact() -> Dict[str, Any]:
     return _sanitize(await get_agent_work_impact())
 
 
+@router.get("/work-impact/summary")
+async def work_impact_summary() -> Dict[str, Any]:
+    from app.routers.telemetry.agent_ledger_db import get_agent_work_impact
+
+    return _sanitize(await get_agent_work_impact(summary=True))
+
+
 @router.get("/changes")
 async def changes(limit: int = Query(100, ge=1, le=2000), offset: int = Query(0, ge=0)) -> Dict[str, Any]:
     from app.routers.telemetry.agent_ledger_db import get_agent_changes
