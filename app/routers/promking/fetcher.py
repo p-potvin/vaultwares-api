@@ -11,6 +11,8 @@ The wire format is documented at:
 Env vars:
   PROMKING_SHARED_TUBE_PATH   absolute path to the shared-tube checkout
                               (default: ../../Prom-King/shared-tube relative to pipelines)
+  PROMKING_FETCH_HOST         user@host that runs the CLI over SSH instead of this machine. Its key there is
+                              pinned to one command, which gets the CLI's own arguments.
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import random
 import time
@@ -614,19 +617,31 @@ async def _validate_video_terms(
     v["studios"] = _unique_names(classified_studios)
 
 
+def _remote_fetch_command(host: str, args: list[str]) -> list[str]:
+    """The CLI on another machine. Names can hold spaces and quotes, and SSH hands the far side one string."""
+    if host.startswith("-"):
+        raise ValueError("PROMKING_FETCH_HOST must be user@host")
+    return [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
+        host,
+        shlex.join(args),
+    ]
+
+
 async def _run_subprocess_for_page(
     state: RunState, page_num: int
 ) -> tuple[list[dict], dict | None]:
-    cli = _shared_tube_path() / "shared" / "src" / "fetcher" / "cli.ts"
-    if not cli.exists():
+    fetch_host = os.environ.get("PROMKING_FETCH_HOST", "").strip()
+    cwd = _shared_tube_path()
+    cli = cwd / "shared" / "src" / "fetcher" / "cli.ts"
+    if not fetch_host and not cli.exists():
         raise FileNotFoundError(f"fetcher CLI not found at {cli}")
 
-    cwd = _shared_tube_path()
     args = [
-        "--filter",
-        "@promking/shared-tube",
-        "fetcher:run",
-        "--",
         f"--site={state.site}",
         f"--source={state.source}",
         "--pages=1",
@@ -639,10 +654,20 @@ async def _run_subprocess_for_page(
             args.append(f"--termName={state.term_name}")
         if state.term_slug:
             args.append(f"--termSlug={state.term_slug}")
+    if not fetch_host:
+        args = ["--filter", "@promking/shared-tube", "fetcher:run", "--", *args]
 
     is_windows = platform.system() == "Windows"
     PIPE_LIMIT = 10 * 1024 * 1024  # 10 MiB
-    if is_windows:
+    if fetch_host:
+        proc = await asyncio.create_subprocess_exec(
+            *_remote_fetch_command(fetch_host, args),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=PIPE_LIMIT,
+        )
+    elif is_windows:
         shell_cmd = "pnpm " + " ".join(f'"{a}"' if " " in a else a for a in args)
         proc = await asyncio.create_subprocess_shell(
             shell_cmd,
