@@ -4,7 +4,7 @@ Read this first every session; update it before you stop. Keep it under about 20
 `docs/state/SESSIONS.md` (newest first) or a dated file under `docs/state/`.
 
 Owner: michael
-Last updated: Sat, 26 Dec 2026 16:36 (Claude, faster search)
+Last updated: Sat, 26 Dec 2026 16:23 (Claude, faster search)
 
 ## Mandate
 
