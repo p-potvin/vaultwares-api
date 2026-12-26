@@ -21,6 +21,7 @@ Not checked: this file was created from a cloud session that can't reach the PC.
 
 - Dependabot PR #104 (filelock bump), open.
 - Thu, 24 Dec 2026: PR #117, term counts leave out videos the sites hide; waits for michael.
+- Fri, 25 Dec 2026: term searches and term pages count videos without rebuilding the hidden set for every term (v0.1.61); waits for michael.
 - Fri, 25 Dec 2026: imports no longer create categories from a source's tags (v0.1.60); waits for michael.
 
 ## Next actions

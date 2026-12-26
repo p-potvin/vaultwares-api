@@ -6,23 +6,37 @@ enabled and none of its performers, studios or categories is disabled.
 """
 from __future__ import annotations
 
-# Not correlated, so Postgres builds it once per query and hashes it.
-_HIDDEN_VIDEO_IDS = (
-    "SELECT vp.video_id FROM video_pornstars vp JOIN pornstars p ON p.id = vp.pornstar_id WHERE p.disabled = true"
-    " UNION ALL "
-    "SELECT vs.video_id FROM video_studios vs JOIN studios s ON s.id = vs.studio_id WHERE s.disabled = true"
-    " UNION ALL "
-    "SELECT vc.video_id FROM video_categories vc JOIN categories c ON c.id = vc.category_id WHERE c.disabled = true"
+# (link table, term table, join, link alias, term alias) for the three kinds of term.
+_LINKS = (
+    ("video_pornstars vp", "pornstars p", "p.id = vp.pornstar_id", "vp", "p"),
+    ("video_studios vs", "studios s", "s.id = vs.studio_id", "vs", "s"),
+    ("video_categories vc", "categories c", "c.id = vc.category_id", "vc", "c"),
+)
+
+# Not correlated: Postgres builds the set of hidden videos and hashes it. Inside a
+# per-term subquery it builds that set again for every term.
+_HIDDEN_VIDEO_IDS = " UNION ALL ".join(
+    f"SELECT {lk}.video_id FROM {link} JOIN {term} ON {on} WHERE {t}.disabled = true"
+    for link, term, on, lk, t in _LINKS
 )
 
 
-def countable_video_sql(alias: str, public: bool = True) -> str:
+def countable_video_sql(alias: str, public: bool = True, *, whole_catalog: bool = False) -> str:
     """Condition on a ``videos`` row (named ``alias``) for it to count.
 
     ``public=False`` is for admin views that include disabled terms: every video
     of a disabled term is hidden, so the public rule would show them all as 0.
+
+    By default each video is looked up on its own, which suits a search or one
+    page of terms. ``whole_catalog=True`` builds the set of hidden videos once,
+    which is faster when one query counts every term.
     """
     enabled = f"{alias}.disabled_at IS NULL"
     if not public:
         return enabled
-    return f"{enabled} AND {alias}.id NOT IN ({_HIDDEN_VIDEO_IDS})"
+    if whole_catalog:
+        return f"{enabled} AND {alias}.id NOT IN ({_HIDDEN_VIDEO_IDS})"
+    return enabled + "".join(
+        f" AND NOT EXISTS (SELECT 1 FROM {link} JOIN {term} ON {on} WHERE {t}.disabled = true AND {lk}.video_id = {alias}.id)"
+        for link, term, on, lk, t in _LINKS
+    )

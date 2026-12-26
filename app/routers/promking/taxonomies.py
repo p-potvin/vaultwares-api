@@ -254,7 +254,7 @@ async def list_terms(
     site: Site | None = Query(None, description="Deprecated, ignored. Taxonomies are global."),
     limit: int = Query(100, ge=1, le=50000),
     offset: int = Query(0, ge=0),
-    q: str | None = Query(None, description="Fuzzy name search (ILIKE)."),
+    q: str | None = Query(None, description="Keyword filter on the name (ILIKE)."),
     gender: str | None = Query(
         None,
         description=(
@@ -404,7 +404,7 @@ async def list_terms(
                 SELECT {select_cols}, COUNT(DISTINCT videos.id)::int AS video_count
                 FROM {table}
                 LEFT JOIN {join_table} ON {join_table}.{term_column} = {table}.id
-                LEFT JOIN videos ON videos.id = {join_table}.video_id AND {countable_video_sql('videos', public_counts)}
+                LEFT JOIN videos ON videos.id = {join_table}.video_id AND {countable_video_sql('videos', public_counts, whole_catalog=True)}
                 WHERE {table}.deleted_at IS NULL
                 {''.join(f' AND {clause}' for clause in extra_where)}
                 GROUP BY {group_cols}
@@ -456,7 +456,7 @@ async def list_terms(
                 SELECT {select_cols}, COUNT(DISTINCT videos.id)::int AS video_count
                 FROM {table}
                 LEFT JOIN {join_table} ON {join_table}.{term_column} = {table}.id
-                LEFT JOIN videos ON videos.id = {join_table}.video_id AND {countable_video_sql('videos', public_counts)}
+                LEFT JOIN videos ON videos.id = {join_table}.video_id AND {countable_video_sql('videos', public_counts, whole_catalog=not q)}
                 WHERE {table}.deleted_at IS NULL
                 {''.join(f' AND {clause}' for clause in extra_where)}
                 GROUP BY {group_cols}
