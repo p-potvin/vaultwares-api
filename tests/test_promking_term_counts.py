@@ -62,10 +62,27 @@ def list_sql(monkeypatch, **kw):
 
 def test_rule_matches_the_video_list():
     where, _joins, _params = build_video_filters(disabled="false")
-    rule = countable_video_sql("videos")
-    for part in ["videos.disabled_at IS NULL", *HIDDEN]:
-        assert part in where
-        assert part in rule
+    for rule in (countable_video_sql("videos"), countable_video_sql("videos", whole_catalog=True)):
+        for part in ["videos.disabled_at IS NULL", *HIDDEN]:
+            assert part in where
+            assert part in rule
+
+
+@pytest.mark.parametrize("kw, per_video", [
+    ({"sort": "name_asc", "q": "a"}, True),
+    ({"sort": "videos_desc", "q": "a"}, True),
+    ({"sort": "name_asc"}, True),
+    ({"sort": "videos_desc"}, False),
+    ({"sort": "videos_desc", "letter": "a", "disabled": "0", "include_disabled": True}, None),
+])
+def test_searches_do_not_rebuild_the_hidden_set(monkeypatch, kw, per_video):
+    """A search looks each video up; only a count over every term builds the set."""
+    sql = list_sql(monkeypatch, **kw)
+    if per_video is None:
+        assert "NOT IN" not in sql and "NOT EXISTS" not in sql
+    else:
+        assert ("NOT EXISTS" in sql) is per_video
+        assert ("NOT IN" in sql) is not per_video
 
 
 @pytest.mark.parametrize("kw", [
