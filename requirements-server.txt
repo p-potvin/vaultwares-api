@@ -1,0 +1,24 @@
+# What the API needs on a server that runs no models: about 200 MB instead of 7.5 GB (requirements.txt).
+# Without torch and transformers, image upscaling and face detection answer "not available".
+fastapi
+# See requirements.txt: 1.46 breaks every request.
+opentelemetry-api>=1.44.0,<1.46
+uvicorn[standard]
+pydantic
+httpx
+requests
+python-multipart
+python-dotenv
+PyYAML
+psutil>=5.9.0
+tortoise-orm<1.0
+asyncpg
+websockets
+python-jose[cryptography]
+bcrypt==4.0.1
+passlib[bcrypt]
+webauthn
+apscheduler>=3.10
+beautifulsoup4
+Pillow>=12.3.0
+numpy>=1.24.0
