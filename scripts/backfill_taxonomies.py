@@ -31,7 +31,7 @@ logger = logging.getLogger("backfill")
 
 DEFAULT_DB_URL = os.environ.get(
     "PROMKING_DB_URL",
-    "postgres://postgres:USIpIIfFC-edPvJqp5nxFsLySo8JpDp0@127.0.0.1:5433/promking",
+    "postgres://postgres@127.0.0.1:5433/promking",
 )
 
 
