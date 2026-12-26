@@ -627,6 +627,7 @@ def _remote_fetch_command(host: str, args: list[str]) -> list[str]:
         "-o", "ConnectTimeout=15",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=4",
+        "--",  # without it ssh reads the command's own --site=... as options, even after the host
         host,
         shlex.join(args),
     ]

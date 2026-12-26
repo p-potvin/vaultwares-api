@@ -2,6 +2,8 @@
 import asyncio
 import json
 import shlex
+import shutil
+import subprocess
 
 import pytest
 
@@ -75,6 +77,15 @@ async def test_without_a_host_the_checkout_here_is_used(monkeypatch, tmp_path):
     command, kwargs = calls[0]
     assert command[1:6] == ("--filter", "@promking/shared-tube", "fetcher:run", "--", "--site=fxv")
     assert kwargs["cwd"] == str(tmp_path)
+
+
+@pytest.mark.skipif(not shutil.which("ssh"), reason="needs ssh")
+def test_the_real_ssh_accepts_the_command():
+    command = _remote_fetch_command("fetch@far.internal", ["--site=fxv", "--source=alpha"])
+    # -G only prints the settings it would use: no connection.
+    done = subprocess.run([command[0], "-G", *command[1:]], capture_output=True, text=True, timeout=20)
+    assert done.returncode == 0, done.stderr
+    assert "hostname far.internal" in done.stdout
 
 
 def test_an_option_is_not_a_host():
