@@ -142,3 +142,52 @@ async def test_ai_keyword_side_runs(search_db):
         site="fxv", q="sunny beach", studio=None, pornstar=None, category=None, duration_min=1, duration_max=100
     )
     assert ids == [1, 2, 4]
+
+
+@needs_db
+@pytest.mark.anyio
+async def test_search_pages(search_db):
+    args = dict(request=None, limit=2, q="sunny beach", related_to=None, exclude_slug=None, sort="default", **FILTERS)
+    pages = [[v.slug for v in await videos.list_videos(offset=o, **args)] for o in (0, 2, 4)]
+    # Past the last page there is nothing: the any-word matches must not appear there.
+    assert pages == [["exact", "phrase"], ["linked"], []]
+
+
+@needs_db
+@pytest.mark.anyio
+async def test_search_scores_linked_names(search_db):
+    async with search_db.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO categories (id, name, slug, disabled) VALUES
+                (2, 'Red Door', 'red-door', false), (3, 'The Red Door Club', 'club', false),
+                (4, 'Door', 'door', false), (5, 'Red', 'red', false), (6, 'Hidden', 'hidden', true);
+            INSERT INTO videos (id, title, slug, views) VALUES
+                (11, 'v', 'words', 900), (12, 'v', 'has-phrase', 5), (13, 'v', 'exact-name', 1), (14, 'v', 'one', 999),
+                (15, 'Red Door', 'exact-hidden', 1);
+            INSERT INTO video_categories VALUES (11, 4), (11, 5), (12, 3), (13, 2), (14, 5), (15, 6);
+        """)
+    assert await _search("red door") == ["exact-name", "has-phrase", "words"]
+    assert set(await _search("red")) == {"exact-name", "has-phrase", "words", "one"}
+    # The page keeps its order and shows the names linked to each video.
+    assert await _search("sunny doe") == ["linked"]
+
+
+@needs_db
+@pytest.mark.anyio
+async def test_search_ignores_names_that_may_not_add_videos(search_db):
+    async with search_db.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO pornstars (id, name, slug, gender, deleted_at, disabled, undesirable) VALUES
+                (21, 'Zed Woman', 'w', 'female', NULL, false, false), (22, 'Zed Unknown', 'u', NULL, NULL, false, false),
+                (23, 'Zed Man', 'm', 'male', NULL, false, false), (24, 'Zed Gone', 'g', 'female', now(), false, false),
+                (25, 'Zed Bad', 'b', 'female', NULL, false, true), (26, 'Zed Off', 'o', 'female', NULL, true, false);
+            INSERT INTO videos (id, title, slug) VALUES (21, 'v', 'woman'), (22, 'v', 'unknown'), (23, 'v', 'man'),
+                (24, 'v', 'gone'), (25, 'v', 'bad'), (26, 'v', 'off'), (27, 'Park', 'park-man');
+            INSERT INTO video_pornstars SELECT n, n FROM generate_series(21, 26) n;
+            INSERT INTO video_pornstars VALUES (27, 23);
+        """)
+    assert set(await _search("zed")) == {"woman", "unknown"}
+    # A man's name can't bring a video in, but it counts once the title matches.
+    assert await _search("park zed") == ["park-man"]
+    # The any-word search follows the same rules.
+    assert set(await _search("zed nothingelse")) == {"woman", "unknown"}

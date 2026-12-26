@@ -1,6 +1,6 @@
 from datetime import date
 
-from app.routers.promking.search_rank import build_keyword_coverage, build_keyword_rank, keyword_parts, parse_query_dates
+from app.routers.promking.search_rank import build_keyword_sql, keyword_parts, parse_query_dates
 from app.routers.promking.videos import build_video_filters_ranked
 
 TODAY = date(2026, 12, 16)
@@ -43,22 +43,23 @@ def test_rank_sql_requires_all_words():
         params.append(v)
         return f"${len(params)}"
 
-    coverage = build_keyword_coverage(["lazy", "blondes"], add)
-    rank, _anchor = build_keyword_rank("lazy blondes", ["lazy", "blondes"], add)
-    assert coverage.count(" AND ") == 1
-    assert "GREATEST(" in rank and "%lazy blondes%" in params
+    keyword = build_keyword_sql("lazy blondes", ["lazy", "blondes"], add)
+    assert keyword.coverage.count(" AND ") == 2  # both words, and one of them in a name that may add videos
+    assert "GREATEST(" in keyword.rank and "%lazy blondes%" in params
+    # From the matching names to their videos, never the names of each video (that took seconds).
+    assert "LATERAL" not in keyword.joins and keyword.joins.count("GROUP BY kl.video_id") == 3
 
 
 def test_public_q_adds_rank_and_coverage_any_fallback():
     where, joins, params, rank = build_video_filters_ranked(site="sexyprn", q="lazy blondes")
-    assert rank is not None and "LATERAL" in joins and "kc.t LIKE" in where
+    assert rank is not None and "kw_ca" in joins and "kw_ca.w1" in where
     where_any, _, _, rank_any = build_video_filters_ranked(site="sexyprn", q="lazy blondes", keyword_match="any")
-    assert rank_any is not None and "kc.t LIKE" not in where_any
+    assert rank_any is not None and "kw_ca.w1" not in where_any and "to_tsvector(" in where_any
 
 
 def test_admin_q_has_no_rank():
     _, joins, _, rank = build_video_filters_ranked(site="sexyprn", q="lazy", admin=True)
-    assert rank is None and "LATERAL" not in joins
+    assert rank is None and "kw_ca" not in joins
 
 
 def test_date_only_query():

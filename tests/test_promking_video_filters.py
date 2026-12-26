@@ -1,4 +1,5 @@
 import re
+
 from app.routers.promking.videos import build_video_filters
 
 
@@ -20,13 +21,12 @@ def test_build_video_filters_adds_taxonomy_and_related_clauses():
     assert "related_pornstars" in joins_sql
     assert "related_studios" in joins_sql
     assert "related_categories" in joins_sql
-    assert "to_tsvector('english', v_q.title)" in where_sql
-    # Multi-word queries now include fuzzy OR tsquery and ANY pattern matching for cross-entity search
+    assert "lower(videos.title) LIKE" in where_sql
     # Placeholders shift with the relevance params; check by value.
     assert re.search(r"pornstar_terms\.slug = \$\d+", where_sql)
     assert re.search(r"related_video\.slug = \$\d+", where_sql)
-    assert params[0] == "%studio search%"
-    assert ["%studio%", "%search%"] in params
+    assert "studio search" in params and "%studio search%" in params
+    assert ["%studio%", "%search%", "%studio search%"] in params
     for v in ("jane-star", "sample-studio", "trending-hd", "current-video"):
         assert v in params
 
@@ -37,16 +37,15 @@ def test_build_video_filters_q_matches_linked_taxonomy_names():
     "brazzers" found 0 videos while the studio had 17 linked. q must also match
     the names of linked pornstars/studios/categories.
     """
-    where_sql, _joins_sql, params = build_video_filters(site="fxv", q="brazzers")
+    where_sql, joins_sql, params = build_video_filters(site="fxv", q="brazzers")
 
-    assert "to_tsvector('english', v_q.title)" in where_sql
-    assert "video_pornstars" in where_sql
-    assert "video_studios" in where_sql
-    assert "video_categories" in where_sql
-    assert "q_p.disabled = false AND q_p.undesirable = false" in where_sql
-    assert "ILIKE" in where_sql
-    # Prefilter (substring + stemmed title) then the relevance/all-words params.
-    assert params[0] == "%brazzers%" and "brazzers" in params
+    for link, alias in (("video_pornstars", "kw_ps"), ("video_studios", "kw_st"), ("video_categories", "kw_ca")):
+        assert f"JOIN {link} kl" in joins_sql
+        assert f"COALESCE({alias}.adds, false)" in where_sql
+    assert joins_sql.count("kt.disabled = false") == 3
+    assert joins_sql.count("kt.undesirable = false") == 3
+    assert "kt.name ILIKE ANY" in joins_sql  # uses the trigram index on the names
+    assert "%brazzers%" in params and "brazzers" in params
 
 
 def test_build_video_filters_q_stays_non_correlated():
@@ -55,26 +54,29 @@ def test_build_video_filters_q_stays_non_correlated():
     re-runs a 17k-row ILIKE scan per candidate video: 24-33s against a copy of
     prod, versus ~150ms non-correlated. Guard the shape so it can't regress.
     """
-    where_sql, _joins_sql, _params = build_video_filters(site="fxv", q="brazzers")
+    where_sql, joins_sql, _params = build_video_filters(site="fxv", q="brazzers")
 
-    assert "videos.id IN (SELECT" in where_sql
     assert "EXISTS" not in where_sql
-    # The correlation predicate that would defeat the hashed subplan.
-    assert "q_vp.video_id = videos.id" not in where_sql
+    assert "LATERAL" not in joins_sql
+    # Inside the joined subqueries nothing refers to the outer video.
+    for subquery in re.findall(r"LEFT JOIN \((.*?GROUP BY kl\.video_id)", joins_sql, flags=re.S):
+        assert "videos." not in subquery
 
 
 def test_build_video_filters_q_does_not_join_taxonomy_tables():
     """
-    Taxonomy matching lives in subqueries. A JOIN would emit one row per linked
-    pornstar/studio/category and inflate both the grid and /count.
+    Taxonomy matching lives in subqueries. A plain JOIN would emit one row per linked
+    pornstar/studio/category and inflate both the grid and /count. The three joined
+    subqueries that score a search are grouped: one row per video.
     """
     _where_sql, joins_sql, _params = build_video_filters(site="fxv", q="brazzers")
 
     # Site join is removed since catalog is global.
     assert "video_sites" not in joins_sql
-    assert "JOIN video_pornstars" not in joins_sql
-    assert "JOIN video_studios" not in joins_sql
-    assert "JOIN video_categories" not in joins_sql
+    outside = re.sub(r"LEFT JOIN \(.*?GROUP BY kl\.video_id\s*\)", "", joins_sql, flags=re.S)
+    assert "video_pornstars" not in outside
+    assert "video_studios" not in outside
+    assert "video_categories" not in outside
 
 
 def test_build_video_filters_taxonomy_filters_exclude_deleted_terms():
@@ -94,11 +96,9 @@ def test_build_video_filters_taxonomy_filters_exclude_deleted_terms():
 
 def test_build_video_filters_q_excludes_deleted_terms():
     """q must not match videos through a term the operator deleted."""
-    where_sql, _joins, _params = build_video_filters(site="fxv", q="angel youngs")
+    _where, joins_sql, _params = build_video_filters(site="fxv", q="angel youngs")
 
-    assert "q_p.deleted_at IS NULL" in where_sql
-    assert "q_s.deleted_at IS NULL" in where_sql
-    assert "q_c.deleted_at IS NULL" in where_sql
+    assert joins_sql.count("kt.deleted_at IS NULL") == 3
 
 
 def test_build_video_filters_disabled_and_source():
@@ -190,13 +190,14 @@ def test_build_video_filters_onlyfans():
 
 
 def test_build_video_filters_q_applies_pornstar_gender():
-    where_sql, _, params = build_video_filters(
+    _, joins_sql, params = build_video_filters(
         site="fxv",
         q="angel",
         pornstar_gender="female,null",
     )
-    assert re.search(r"q_p\.gender::text = ANY\(\$\d+::text\[\]\)", where_sql)
-    assert "(q_p.gender IS NULL OR q_p.gender::text = 'unknown')" in where_sql
+    # Performers only: studios and categories have no gender.
+    assert len(re.findall(r"kt\.gender::text = ANY\(\$\d+::text\[\]\)", joins_sql)) == 1
+    assert "(kt.gender IS NULL OR kt.gender::text = 'unknown')" in joins_sql
     assert ["female"] in params
 
 

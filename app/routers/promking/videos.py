@@ -12,7 +12,7 @@ import time
 from typing import Any
 from .db import get_pool
 from .settings_routes import resolve_pornstar_gender
-from .search_rank import KEYWORD_LATERAL, build_keyword_coverage, build_keyword_rank, keyword_fields_sql, keyword_parts, parse_query_dates
+from .search_rank import build_keyword_sql, keyword_parts, parse_query_dates
 
 
 async def is_admin_request(request: Request) -> bool:
@@ -285,49 +285,29 @@ def build_video_filters_ranked(
             text_q = parsed.text
             phrase, kw_words = keyword_parts(text_q)
             if phrase:
-                # Candidate prefilter: any word in the title or any linked term
-                # name (cheap, index-friendly). Relevance and the all-words rule
-                # are applied on the lateral row below.
-                words = [w for w in kw_words if len(w) >= 2] or [phrase]
-                q_like = add_param(f"%{text_q}%")
-                title_clauses = [f"v_q.title ILIKE {q_like}"]
-                if is_num:
-                    title_clauses.append(f"v_q.id = {add_param(int(num_id))}")
-                word_patterns = [f"%{w}%" for w in words]
-                p_patterns = add_param(word_patterns)
-                title_clauses.append(f"v_q.title ILIKE ANY({p_patterns}::text[])")
-                # Stemmed title match too ("blondes" finds "Blonde").
-                title_clauses.append(
-                    f"to_tsvector('english', v_q.title) @@ to_tsquery('english', {add_param(' | '.join(words))})"
-                )
-                tax_match = f"ILIKE ANY({p_patterns}::text[])"
-
-                q_p_gender_fragment, q_p_gender_params = build_gender_clause(
-                    pornstar_gender, "q_p.gender", len(params) + 1
-                )
-                params.extend(q_p_gender_params)
-                q_p_gender_clause = f" AND {q_p_gender_fragment}" if q_p_gender_fragment else ""
-
-                union_sql = (
-                    f"SELECT v_q.id AS video_id FROM videos v_q WHERE v_q.disabled_at IS NULL AND ({' OR '.join(title_clauses)}) "
-                    f"UNION SELECT q_vp.video_id FROM video_pornstars q_vp JOIN pornstars q_p ON q_p.id = q_vp.pornstar_id WHERE q_p.name {tax_match} AND q_p.deleted_at IS NULL AND q_p.disabled = false AND q_p.undesirable = false{q_p_gender_clause} "
-                    f"UNION SELECT q_vs.video_id FROM video_studios q_vs JOIN studios q_s ON q_s.id = q_vs.studio_id WHERE q_s.name {tax_match} AND q_s.deleted_at IS NULL AND q_s.disabled = false AND q_s.undesirable = false "
-                    f"UNION SELECT q_vc.video_id FROM video_categories q_vc JOIN categories q_c ON q_c.id = q_vc.category_id WHERE q_c.name {tax_match} AND q_c.deleted_at IS NULL AND q_c.disabled = false AND q_c.undesirable = false"
-                )
+                words = kw_words or [phrase]
+                gender_sql, gender_params = build_gender_clause(pornstar_gender, "kt.gender", len(params) + 1)
+                params.extend(gender_params)
+                keyword = build_keyword_sql(phrase, words, add_param, performer_ok=gender_sql or "true")
+                joins.append(keyword.joins)
+                rank_sql = keyword.rank
                 if keyword_match != "any" and not is_num:
-                    # All words across the four fields, checked only for the
-                    # candidates (inside the IN) — in the outer WHERE, Postgres
-                    # evaluated the lookups for every video in the table (6-7s).
-                    coverage_sql = build_keyword_coverage(kw_words or [phrase], add_param, alias="kc")
-                    where.append(
-                        f"videos.id IN (SELECT cand.video_id FROM ({union_sql}) cand "
-                        f"CROSS JOIN LATERAL {keyword_fields_sql('cand.video_id')} kc WHERE {coverage_sql})"
-                    )
+                    where.append(keyword.coverage)
                 else:
-                    where.append(f"videos.id IN ({union_sql})")
-                joins.append(KEYWORD_LATERAL)
-                rank_sql, rank_anchor = build_keyword_rank(phrase, kw_words or [phrase], add_param)
-                where.append(rank_anchor)
+                    # Any word in the title or in a linked name.
+                    p_patterns = add_param([f"%{w}%" for w in words])
+                    title_clauses = [f"v_q.title ILIKE {add_param(f'%{text_q}%')}"]
+                    if is_num:
+                        title_clauses.append(f"v_q.id = {add_param(int(num_id))}")
+                    title_clauses.append(f"v_q.title ILIKE ANY({p_patterns}::text[])")
+                    # Stemmed title match too ("blondes" finds "Blonde").
+                    title_clauses.append(
+                        f"to_tsvector('english', v_q.title) @@ to_tsquery('english', {add_param(' | '.join(words))})"
+                    )
+                    where.append(
+                        f"(videos.id IN (SELECT v_q.id FROM videos v_q WHERE v_q.disabled_at IS NULL AND ({' OR '.join(title_clauses)}))"
+                        f" OR {keyword.adds})"
+                    )
     if pornstar:
         joins.extend(
             [
@@ -424,15 +404,24 @@ def build_video_filters_ranked(
     return " AND ".join(where), "\n        ".join(joins), params, rank_sql
 
 
+async def fetch_search(conn, sql: str, *params) -> list:
+    """Run a statement built from a keyword search (count or ids, not the full rows).
+
+    Postgres guesses that a word matches a few videos when it can be thousands, and
+    then joins them one by one, which takes seconds. Without nested loops it hashes.
+    """
+    async with conn.transaction():
+        await conn.execute("SET LOCAL enable_nestloop = off")
+        return await conn.fetch(sql, *params)
+
+
 async def _keyword_filters(conn, **kwargs) -> tuple[str, str, list, str | None]:
     """build_video_filters_ranked with the all-words rule, falling back to
     any-word matching when the strict form finds nothing (public `q` only)."""
     built = build_video_filters_ranked(**kwargs)
     if built[3] is None:
         return built
-    found = await conn.fetchval(
-        f"SELECT EXISTS (SELECT 1 FROM videos {built[1]} WHERE {built[0]})", *built[2]
-    )
+    found = await fetch_search(conn, f"SELECT 1 FROM videos {built[1]} WHERE {built[0]} LIMIT 1", *built[2])
     if found:
         return built
     return build_video_filters_ranked(**kwargs, keyword_match="any")
@@ -1558,30 +1547,22 @@ async def list_videos(
     )
 
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        where_sql, joins, params, rank_sql = await _keyword_filters(
-            conn,
-            site=site,
-            q=q,
-            pornstar=pornstar,
-            studio=studio,
-            category=category,
-            related_to=related_to,
-            exclude_slug=exclude_slug,
-            disabled=disabled,
-            source=source,
-            health=health,
-            onlyfans=onlyfans,
-            admin=admin,
-            pornstar_gender=effective_pornstar_gender,
-        )
-    # Optional gender filter on the embedded pornstars_json subquery.
-    gender_fragment, gender_params = build_gender_clause(
-        effective_pornstar_gender, "a.gender", len(params) + 1
+    filters = dict(
+        site=site,
+        q=q,
+        pornstar=pornstar,
+        studio=studio,
+        category=category,
+        related_to=related_to,
+        exclude_slug=exclude_slug,
+        disabled=disabled,
+        source=source,
+        health=health,
+        onlyfans=onlyfans,
+        admin=admin,
+        pornstar_gender=effective_pornstar_gender,
     )
-    params.extend(gender_params)
-    pornstar_gender_clause = f" AND {gender_fragment}" if gender_fragment else ""
-    
+    where_sql, joins, params, rank_sql = build_video_filters_ranked(**filters)
     # Determine sorting order
     if sort == "title_asc":
         sort_order = "videos.title ASC"
@@ -1638,6 +1619,40 @@ async def list_videos(
              WHERE created_at > now() - interval '7 days'
              GROUP BY video_id
         ) vplays ON vplays.video_id = videos.id"""
+
+    if rank_sql is not None:
+        # A keyword search finds and orders the ids first; the full rows are then read for this page only.
+        async def page_ids(where: str, join: str, values: list) -> list[int]:
+            rows = await fetch_search(
+                conn,
+                f"SELECT videos.id FROM videos {plays_join} {join} WHERE {where} ORDER BY {sort_order}"
+                f" LIMIT ${len(values) + 1} OFFSET ${len(values) + 2}",
+                *values, limit, offset,
+            )
+            return [r["id"] for r in rows]
+
+        async with pool.acquire() as conn:
+            ids = await page_ids(where_sql, joins, params)
+            if not ids:
+                # Nothing has every word, or this page is past the end. Only the first allows any-word matches.
+                if offset:
+                    where_sql, joins, params, any_rank = await _keyword_filters(conn, **filters)
+                else:
+                    where_sql, joins, params, any_rank = build_video_filters_ranked(**filters, keyword_match="any")
+                sort_order = sort_order.replace(rank_sql, any_rank)
+                ids = await page_ids(where_sql, joins, params)
+        if not ids:
+            return []
+        where_sql, joins, plays_join, params = "videos.id = ANY($1::int[])", "", "", [ids]
+        sort_order = "array_position($1::int[], videos.id)"
+        limit, offset = len(ids), 0
+
+    # Optional gender filter on the embedded pornstars_json subquery.
+    gender_fragment, gender_params = build_gender_clause(
+        effective_pornstar_gender, "a.gender", len(params) + 1
+    )
+    params.extend(gender_params)
+    pornstar_gender_clause = f" AND {gender_fragment}" if gender_fragment else ""
 
     limit_param = f"${len(params) + 1}"
     offset_param = f"${len(params) + 2}"
@@ -1782,30 +1797,33 @@ async def count_videos(
     )
 
     pool = await get_pool()
+    filters = dict(
+        site=site,
+        q=q,
+        pornstar=pornstar,
+        studio=studio,
+        category=category,
+        disabled=disabled,
+        source=source,
+        health=health,
+        onlyfans=onlyfans,
+        admin=admin,
+        pornstar_gender=effective_pornstar_gender,
+    )
+    where_sql, joins, params, rank_sql = build_video_filters_ranked(**filters)
+
+    def count_sql(where: str, join: str) -> str:
+        count_expr = "COUNT(DISTINCT videos.id)" if join else "COUNT(*)"
+        return f"SELECT {count_expr} AS total FROM videos {join} WHERE {where}"
+
     async with pool.acquire() as conn:
-        where_sql, joins, params, _rank = await _keyword_filters(
-            conn,
-            site=site,
-            q=q,
-            pornstar=pornstar,
-            studio=studio,
-            category=category,
-            disabled=disabled,
-            source=source,
-            health=health,
-            onlyfans=onlyfans,
-            admin=admin,
-            pornstar_gender=effective_pornstar_gender,
-        )
-    count_expr = "COUNT(DISTINCT videos.id)" if joins else "COUNT(*)"
-    sql = f"""
-        SELECT {count_expr} AS total
-        FROM videos
-        {joins}
-        WHERE {where_sql}
-    """
-    async with pool.acquire() as conn:
-        total = await conn.fetchval(sql, *params)
+        if rank_sql is None:
+            total = await conn.fetchval(count_sql(where_sql, joins), *params)
+        else:
+            total = (await fetch_search(conn, count_sql(where_sql, joins), *params))[0]["total"]
+            if not total:  # nothing has every word: count the any-word matches the list shows
+                where_sql, joins, params, _ = build_video_filters_ranked(**filters, keyword_match="any")
+                total = (await fetch_search(conn, count_sql(where_sql, joins), *params))[0]["total"]
     return {"total": int(total or 0)}
 
 
