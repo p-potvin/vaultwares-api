@@ -25,6 +25,10 @@ from typing import Optional
 
 import asyncpg
 
+# A connection is closed and replaced after this many queries. Postgres keeps memory per connection, and ours grew to
+# 230 MB each within hours, until the server ran out. asyncpg's default (50,000) is far too late for that.
+MAX_QUERIES_PER_CONNECTION = 2000
+
 _pool: Optional[asyncpg.Pool] = None
 _admin_pool: Optional[asyncpg.Pool] = None
 
@@ -63,6 +67,7 @@ async def get_pool() -> asyncpg.Pool:
             dsn=_get_normalized_dsn(),
             min_size=2,
             max_size=20,
+            max_queries=MAX_QUERIES_PER_CONNECTION,
             init=_register_json_codecs,
         )
     return _pool
@@ -79,6 +84,7 @@ async def get_admin_pool() -> asyncpg.Pool:
             dsn=_get_normalized_dsn(),
             min_size=1,
             max_size=6,
+            max_queries=MAX_QUERIES_PER_CONNECTION,
             init=_register_json_codecs,
         )
     return _admin_pool
