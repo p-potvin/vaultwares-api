@@ -284,6 +284,8 @@ _MONITOR_LOADED = False
 try:
     from app.routers.monitor import router as monitor_router
     app.include_router(monitor_router)
+    from app.routers.monitor.timeline import router as timeline_router
+    app.include_router(timeline_router)
     _MONITOR_LOADED = True
 except Exception as err:
     logger.warning("Monitor router not loaded: %s", err)
