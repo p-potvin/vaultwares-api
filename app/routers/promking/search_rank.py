@@ -157,82 +157,83 @@ def _light_stem(w: str) -> str:
     return w
 
 
-# One row per video with its four searchable fields, lowercased. Term fields are
-# " | a | b | " so an exact name can be matched as "| name |".
-def keyword_fields_sql(id_expr: str) -> str:
-    return f"""(
-            SELECT lower(kv.title) AS t,
-                   COALESCE((SELECT ' | ' || string_agg(lower(kp.name), ' | ') || ' | '
-                               FROM video_pornstars kvp JOIN pornstars kp ON kp.id = kvp.pornstar_id
-                              WHERE kvp.video_id = {id_expr} AND kp.deleted_at IS NULL AND kp.disabled = false), '') AS ps,
-                   COALESCE((SELECT ' | ' || string_agg(lower(ks.name), ' | ') || ' | '
-                               FROM video_studios kvs JOIN studios ks ON ks.id = kvs.studio_id
-                              WHERE kvs.video_id = {id_expr} AND ks.deleted_at IS NULL AND ks.disabled = false), '') AS st,
-                   COALESCE((SELECT ' | ' || string_agg(lower(kc.name), ' | ') || ' | '
-                               FROM video_categories kvc JOIN categories kc ON kc.id = kvc.category_id
-                              WHERE kvc.video_id = {id_expr} AND kc.deleted_at IS NULL AND kc.disabled = false), '') AS ca
-              FROM videos kv WHERE kv.id = {id_expr}
-        )"""
+# The three kinds of names linked to a video: alias, link table, name table, link column.
+_TERM_FIELDS = (
+    ("kw_ps", "video_pornstars", "pornstars", "pornstar_id"),
+    ("kw_st", "video_studios", "studios", "studio_id"),
+    ("kw_ca", "video_categories", "categories", "category_id"),
+)
 
 
-# Joined onto the outer `videos` row for ranking (ORDER BY only, so it is
-# computed for matching rows, never for the whole table).
-KEYWORD_LATERAL = f"LEFT JOIN LATERAL {keyword_fields_sql('videos.id')} kw ON true"
+@dataclass
+class KeywordSql:
+    joins: str     # one row per video for each kind of name that matches something
+    coverage: str  # every word is found in the title or in a linked name, at least one in a name that may add videos
+    adds: str      # a linked name that may add videos has one of the words
+    rank: str      # the relevance score described in the module docstring
 
 
-def build_keyword_coverage(words: list[str], add_param: Callable[[object], str], alias: str = "kw") -> str:
-    """Every word is found in at least one field of the lateral row.
+def build_keyword_sql(
+    phrase: str, words: list[str], add_param: Callable[[object], str], performer_ok: str = "true"
+) -> KeywordSql:
+    """Joins and expressions that score `videos` rows for a search.
 
-    Adds only the parameters it uses: Postgres rejects a statement that is sent a
-    parameter it never mentions ("could not determine data type of parameter $n").
+    Works from the names to the videos: the few performers, studios and categories
+    whose name matches come first (trigram index), then the videos linked to them.
+    Looking up the names of each candidate video instead took seconds for a word
+    that thousands of videos share (Sat, 26 Dec 2026).
+
+    Every parameter is used in `joins`, so the same parameter list is valid for the
+    list, the count and the existence check. Postgres rejects a statement that is
+    sent a parameter it never mentions.
+
+    performer_ok: SQL condition on `kt` for performers that may bring a video into
+    the results (the site's gender setting). Names that don't meet it, or that are
+    marked undesirable, still count for the words, but not on their own.
     """
-    params = [add_param(f"%{w}%") for w in words]
-    clauses = [
-        f"({alias}.t LIKE {p} OR {alias}.ps LIKE {p} OR {alias}.st LIKE {p} OR {alias}.ca LIKE {p})" for p in params
-    ]
-    return "(" + " AND ".join(clauses) + ")" if clauses else "TRUE"
-
-
-def build_keyword_rank(
-    phrase: str,
-    words: list[str],
-    add_param: Callable[[object], str],
-    alias: str = "kw",
-) -> tuple[str, str]:
-    """(rank_sql, anchor_sql) over the `kw` lateral row.
-
-    rank_sql: the relevance score described in the module docstring.
-    anchor_sql: always true; put it in the WHERE clause. It mentions every rank
-    parameter, so the same parameter list also works for queries that don't order
-    by relevance (counts, existence checks, other sorts).
-    """
-    p_phrase = add_param(f"%{phrase}%")
-    p_exact_term = add_param(f"% | {phrase} | %")
     p_exact = add_param(phrase)
-    word_params = [add_param(f"%{w}%") for w in words]
-    n = max(1, len(words))
+    p_phrase = add_param(f"%{phrase}%")
+    p_words = [add_param(f"%{w}%") for w in words]
+    p_any = add_param([f"%{w}%" for w in words] + [f"%{phrase}%"])
+    n = len(words)
 
-    def frac(col: str) -> str:
-        if not word_params:
-            return "0"
-        hits = " + ".join(f"(CASE WHEN {alias}.{col} LIKE {p} THEN 1 ELSE 0 END)" for p in word_params)
-        return f"(({hits})::float / {n})"
-
-    def field(col: str, exact_sql: str) -> str:
-        f = frac(col)
+    def score(exact: str, has_phrase: str, has_words: list[str]) -> str:
+        hits = " + ".join(f"(CASE WHEN {h} THEN 1 ELSE 0 END)" for h in has_words)
         return (
-            f"(CASE WHEN {exact_sql} THEN 4.0 "
-            f"WHEN {alias}.{col} LIKE {p_phrase} THEN 3.0 "
-            f"WHEN {f} >= 1 THEN 2.0 ELSE {f} END)"
+            f"(CASE WHEN {exact} THEN 4.0 WHEN {has_phrase} THEN 3.0 "
+            f"WHEN ({hits}) >= {n} THEN 2.0 ELSE ({hits})::float / {n} END)"
         )
 
-    title = field("t", f"{alias}.t = {p_exact}")
-    perf = field("ps", f"{alias}.ps LIKE {p_exact_term}")
-    studio = field("st", f"{alias}.st LIKE {p_exact_term}")
-    cat = field("ca", f"{alias}.ca LIKE {p_exact_term}")
-    fields = [title, perf, studio, cat]
-    best = f"GREATEST({', '.join(fields)})"
-    rank_sql = f"({best} + 0.5 * (({' + '.join(fields)}) - {best}))"
+    joins = []
+    for alias, link, names, column in _TERM_FIELDS:
+        flags = ", ".join(f"lower(kt.name) LIKE {p} AS w{i}" for i, p in enumerate(p_words))
+        found = ", ".join(f"bool_or(km.w{i}) AS w{i}" for i in range(n))
+        any_word = " OR ".join(f"km.w{i}" for i in range(n))
+        may_add = "kt.undesirable = false" + (f" AND {performer_ok}" if names == "pornstars" else "")
+        field_score = score("bool_or(km.ex)", "bool_or(km.ph)", [f"bool_or(km.w{i})" for i in range(n)])
+        joins.append(
+            f"""LEFT JOIN (
+            SELECT kl.video_id, {found}, bool_or(km.may_add AND ({any_word})) AS adds, {field_score} AS score
+              FROM (SELECT kt.id, lower(kt.name) = {p_exact} AS ex, lower(kt.name) LIKE {p_phrase} AS ph,
+                           ({may_add}) AS may_add, {flags}
+                      FROM {names} kt
+                     WHERE kt.name ILIKE ANY({p_any}::text[]) AND kt.deleted_at IS NULL AND kt.disabled = false) km
+              JOIN {link} kl ON kl.{column} = km.id
+             GROUP BY kl.video_id
+        ) {alias} ON {alias}.video_id = videos.id"""
+        )
 
-    rank_params = ", ".join(f"{p}::text" for p in [p_phrase, p_exact_term, p_exact, *word_params])
-    return rank_sql, f"num_nulls({rank_params}) = 0"
+    title = "lower(videos.title)"
+    coverage = " AND ".join(
+        "(" + " OR ".join([f"{title} LIKE {p}"] + [f"COALESCE({alias}.w{i}, false)" for alias, *_ in _TERM_FIELDS]) + ")"
+        for i, p in enumerate(p_words)
+    )
+    in_title = [f"{title} LIKE {p}" for p in p_words]
+    adds = [f"COALESCE({alias}.adds, false)" for alias, *_ in _TERM_FIELDS]
+    linked = "(" + " OR ".join(adds) + ")"
+    coverage += f" AND ({' OR '.join(in_title + adds)})"
+    fields = [score(f"{title} = {p_exact}", f"{title} LIKE {p_phrase}", in_title)]
+    fields += [f"COALESCE({alias}.score, 0)" for alias, *_ in _TERM_FIELDS]
+    best = f"GREATEST({', '.join(fields)})"
+    rank = f"({best} + 0.5 * (({' + '.join(fields)}) - {best}))"
+    return KeywordSql("\n        ".join(joins), f"({coverage})", linked, rank)
