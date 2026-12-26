@@ -2,7 +2,7 @@ import asyncio
 import asyncpg
 
 async def main():
-    dsn = "postgres://postgres:USIpIIfFC-edPvJqp5nxFsLySo8JpDp0@127.0.0.1:5433/promking"
+    dsn = "postgres://postgres@127.0.0.1:5433/promking"
     conn = await asyncpg.connect(dsn)
     try:
         # Check patterns of non-https thumbnail URLs
